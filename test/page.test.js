@@ -194,8 +194,8 @@ t('a browser that asks for a missing page gets the site 404 page; an API client 
     assert.match(notHtml.headers.get('content-type'), /problem\+json/);
 });
 
-t('non-HTML clients get the text route index; robots.txt keeps result pages out', async () => {
-    const r = await request(svc.base, 'GET', '/');
+t('a client that asks for text/plain gets the text route index; robots.txt keeps result pages out', async () => {
+    const r = await request(svc.base, 'GET', '/', { headers: { accept: 'text/plain' } });
     assert.match(r.headers.get('content-type'), /text\/plain/);
     assert.match(r.text, /GET {4}\/api\/v1\/search/);
     assert.match(r.text, /saved-searches/);
