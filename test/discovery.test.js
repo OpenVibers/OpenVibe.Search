@@ -24,6 +24,14 @@ t('boot', async () => {
     await svc.store.apply(doc({ id: 'crawl-prv', visibility: 'private', acl: { subjects: [alice] }, title: 'Private diary', canonical_url: 'https://openvibe.wiki/p/secret', updated_at: '2026-09-20T08:30:00Z' }));
 });
 
+t('the home page answers every crawler: bingbot and GPTBot say */*; only text/plain gets the text index', async () => {
+    const any = await request(svc.base, 'GET', '/', { headers: { accept: '*/*' } });
+    assert.strictEqual(any.status, 200);
+    assert.match(any.headers.get('content-type'), /^text\/html/);
+    assert.match(any.text, /<meta name="robots" content="index, follow/);
+    assert.match((await request(svc.base, 'GET', '/', { headers: { accept: 'text/plain' } })).headers.get('content-type'), /^text\/plain/);
+});
+
 t('GET /llms.txt: what the site is, its public pages and its public endpoints, cached', async () => {
     const r = await request(svc.base, 'GET', '/llms.txt');
     assert.strictEqual(r.status, 200);

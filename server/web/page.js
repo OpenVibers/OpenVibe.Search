@@ -695,7 +695,9 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
     });
 
     router.get('/', async (req, res, next) => {
-        const wantsHtml = /\btext\/html\b/.test(String(req.get('accept') || ''));
+        // The text index is for a client that asks for plain text. bingbot and GPTBot say "*/*" and get the page (2026-12-06).
+        const accept = String(req.get('accept') || '');
+        const wantsHtml = /\btext\/html\b/.test(accept) || !/\btext\/plain\b/.test(accept);
         res.setHeader('Cache-Control', cache.htmlHeaders({ private: true }));
         res.setHeader('Vary', 'Accept, Cookie');
         if (!wantsHtml) return res.type('text/plain').send(TEXT_INDEX);
