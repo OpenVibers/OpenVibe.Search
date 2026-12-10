@@ -414,7 +414,10 @@ main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
 h1 { font-size: 1.4rem; margin: 0 0 4px; }
 .lede { color: var(--muted); margin: 0 0 20px; }
 form { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
-input[type=search] { flex: 1 1 260px; min-width: 0; padding: 10px 12px; font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 8px; }
+/* The field's edge and its focus ring read at 3:1, light themes too (12-09, UI note #438, Codex's light-theme walk: under
+   Cloud the edge, --border, was 1.31:1 and the focus ring 1.60:1 against the page). */
+input[type=search] { flex: 1 1 260px; min-width: 0; padding: 10px 12px; font: inherit; color: inherit; background: transparent; border: 1px solid color-mix(in srgb, var(--muted) 70%, var(--bg)); border-radius: 8px; }
+input[type=search]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 button { padding: 10px 16px; font: inherit; border: 0; border-radius: 8px; background: var(--accent-strong, #1d4ed8); color: var(--on-accent-strong, #fff); cursor: pointer; }
 ol { list-style: none; padding: 0; margin: 0; }
 li { padding: 14px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
