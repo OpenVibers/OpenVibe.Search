@@ -204,6 +204,14 @@ t('a client that asks for text/plain gets the text route index; robots.txt keeps
     assert.match(robots.text, /Disallow: \/api\//);
 });
 
+t('the filter chips are a finger\'s target on a touch screen (UI note #848)', async () => {
+    const r = await html('/?q=kestrel');
+    const css = r.text;
+    const base = css.indexOf('.chip { flex: none;');
+    const touch = css.indexOf('@media (pointer: coarse) { .chip { min-height: 44px; } }');
+    assert.ok(base >= 0 && touch > base, 'a 44 px chip on a touch screen, after the 36 px base rule so it wins');
+});
+
 t('shutdown', async () => { await svc.stop(); });
 
 t.run();
