@@ -580,23 +580,24 @@ function renderNotFound({ origin }) {
             '<meta name="color-scheme" content="light dark">',
             ICON_LINKS,
             `<link rel="stylesheet" href="${ovServe.url(showcase.STYLESHEET)}">`,
+            `<link rel="stylesheet" href="${ovServe.url('kit.css')}">`,
             `<script>${FOOTER_INIT}</script>`,
             `<style>
 body{margin:0;background:var(--bg-primary,#fff);color:var(--text-primary,#1a1a1a);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-main{max-width:760px;margin:0 auto;padding:48px 16px 64px}
-h1{font-size:1.5rem;margin:0 0 8px}
-p{color:var(--text-secondary,#5c5c66);margin:0 0 22px}
-.nf-links{list-style:none;margin:0;padding:0;display:flex;flex-wrap:wrap;gap:10px}
+main{padding:0 16px}
 </style>`,
         ].join('\n'),
+        // The shared not-found card (12-13, the owner, of a not-found page on a phone: "the button styles are lame, need icons,
+        // and the overall layout and design for these kinda pages needs overhaul").
         body: `<div id="navbar-mount"></div>
 <main id="main">
-<h1>Page not found</h1>
-<p>There is no page at this address on ${esc(host)}. The link may be old or mistyped.</p>
-<ul class="nf-links">
-<li><a class="sc-btn sc-primary" href="/">${SITE_NAME} home</a></li>
-<li><a class="sc-btn" href="/updates">What shipped</a></li>
-</ul>
+${require('openvibe-shared/kit').gone({
+        status: 404, title: 'Page not found', icon: 'link-off',
+        text: `There is no page at this address on ${host}. The link may be old or mistyped.`,
+        actions: [{ href: '/', label: `${SITE_NAME} home`, icon: 'search' }, { href: '/saved', label: 'Saved searches', icon: 'list' }, { href: '/updates', label: 'What shipped', icon: 'clock' }],
+        search: { action: '/', name: 'q', placeholder: 'Search OpenVibe', label: 'Search OpenVibe' },
+        report: { href: `https://openvibe.help/tickets/new?site=${host}`, label: 'Report a broken link' },
+    })}
 </main>`,
     });
 }
