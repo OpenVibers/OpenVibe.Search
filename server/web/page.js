@@ -436,6 +436,8 @@ main.results form { margin-bottom: 12px; }
 .chip:hover { color: var(--fg); border-color: var(--accent); }
 .chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .chip.on { color: var(--fg); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+/* A finger's target (12-13, Codex's UI note #848 at 390 px: All sites, Tours and Work hit 36 px; Search is 46). */
+@media (pointer: coarse) { .chip { min-height: 44px; } }
 ol.res > li { padding: 18px 0; }
 .r-src { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; font-size: .8125rem; line-height: 1.3; color: var(--muted); }
 .r-ic { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; font-size: .75rem; font-weight: 800; color: color-mix(in srgb, var(--accent) 75%, var(--fg)); background: color-mix(in srgb, var(--accent) 16%, transparent); }
