@@ -103,6 +103,12 @@ function isFresh(publishedAt, freshness, at) {
     return !Number.isFinite(t) || t >= at - window;
 }
 
+/** A document's picture for its result: facets.image when it is an https address on openvibe.media, else null. */
+function resultImage(facets) {
+    const v = facets && typeof facets.image === 'string' ? facets.image : '';
+    return /^https:\/\/openvibe\.media\/[^\s"'<>\\]{1,190}$/.test(v) ? v : null;
+}
+
 /** One document from Search's index as a fabric result. `scope` decides the group it belongs to. */
 function documentResult(doc, scope) {
     if (!doc || !doc.canonical_url) return null;
@@ -117,7 +123,9 @@ function documentResult(doc, scope) {
         url,
         snippet: snippet || null,
         site: site ? clip(site, 253) : null,
-        image: null,
+        // 12-15 (the owner on openvibe.video's related cards: "previews don't work"): the picture the owner sent as
+        // facets.image (Live's recordings and clips first), only from OpenVibe.Media, which every site's CSP allows.
+        image: resultImage(doc.facets),
         published_at: doc.published_at ? clip(doc.published_at, 40) : null,
         retrieved_at: null,
         provider: null,
