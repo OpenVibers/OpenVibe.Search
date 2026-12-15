@@ -103,6 +103,17 @@ function isFresh(publishedAt, freshness, at) {
     return !Number.isFinite(t) || t >= at - window;
 }
 
+/** Who made it, by name (facets.author, Contracts 0.465.0), or null. */
+function resultAuthor(facets) {
+    const v = facets && typeof facets.author === 'string' ? facets.author.replace(/\s+/g, ' ').trim().slice(0, 80) : '';
+    return v ? { name: v } : null;
+}
+/** How many saw it (facets.views, a whole number), or null. */
+function resultViews(facets) {
+    const n = facets ? Number(facets.views) : NaN;
+    return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
 /** A document's picture for its result: facets.image when it is an https address on openvibe.media, else null. */
 function resultImage(facets) {
     const v = facets && typeof facets.image === 'string' ? facets.image : '';
@@ -126,6 +137,10 @@ function documentResult(doc, scope) {
         // 12-15 (the owner on openvibe.video's related cards: "previews don't work"): the picture the owner sent as
         // facets.image (Live's recordings and clips first), only from OpenVibe.Media, which every site's CSP allows.
         image: resultImage(doc.facets),
+        // 12-15 (the owner on the related cards: "add views + user details"): who made it and how many saw it, when the
+        // owner sends them (Contracts 0.465.0).
+        ...(resultAuthor(doc.facets) ? { author: resultAuthor(doc.facets) } : {}),
+        ...(resultViews(doc.facets) != null ? { views: resultViews(doc.facets) } : {}),
         published_at: doc.published_at ? clip(doc.published_at, 40) : null,
         retrieved_at: null,
         provider: null,

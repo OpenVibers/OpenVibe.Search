@@ -92,7 +92,7 @@ t('boot with the web ladder configured and the fixtures indexed', async () => {
     await svc.store.apply(doc({ owner: 'sources', type: 'item', id: 'src_pulsar', title: 'Pulsar source page', body: 'pulsar', canonical_url: 'https://sources.example/pulsar' }));
     await svc.store.apply(doc({ id: 'failure-public', title: 'Failure report public', body: 'failure', canonical_url: 'https://openvibe.wiki/p/failure' }));
     // 12-15: a picture the owner sends as facets.image (Media's only), and one from elsewhere that is never passed on.
-    await svc.store.apply(doc({ id: 'quasar-pic', title: 'Quasar stream recording', body: 'quasar', canonical_url: 'https://openvibe.wiki/p/quasar', facets: { image: 'https://openvibe.media/t/vod-1-2.jpg?w=320&fmt=webp' } }));
+    await svc.store.apply(doc({ id: 'quasar-pic', title: 'Quasar stream recording', body: 'quasar', canonical_url: 'https://openvibe.wiki/p/quasar', facets: { image: 'https://openvibe.media/t/vod-1-2.jpg?w=320&fmt=webp', author: 'Alex', views: 12 } }));
     await svc.store.apply(doc({ id: 'quasar-other', title: 'Quasar elsewhere', body: 'quasar', canonical_url: 'https://openvibe.wiki/p/quasar-other', facets: { image: 'https://evil.example/x.jpg' } }));
 });
 
@@ -102,6 +102,10 @@ t('a result carries its document\'s picture from facets.image, only from OpenVib
     const by = Object.fromEntries(r.body.results.map((x) => [x.id, x.image]));
     assert.strictEqual(by['quasar-pic'], 'https://openvibe.media/t/vod-1-2.jpg?w=320&fmt=webp');
     assert.strictEqual(by['quasar-other'], null, 'another host\'s picture is never passed on');
+    // Who made it and how many saw it (Contracts 0.465.0), only when sent.
+    const pic = r.body.results.find((x) => x.id === 'quasar-pic'), other = r.body.results.find((x) => x.id === 'quasar-other');
+    assert.deepStrictEqual([pic.author, pic.views], [{ name: 'Alex' }, 12]);
+    assert.ok(!('author' in other) && !('views' in other), 'nothing claimed when nothing was sent');
     const v = contracts.validate('search.fabric-result@1', r.body);
     assert.ok(v.valid, JSON.stringify(v.errors));
 });
