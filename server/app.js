@@ -22,7 +22,7 @@ const { createTrending, trendingRouter, siteSet } = require('./trending');
 const { pageRouter } = require('./web/page');
 const { webhookRouter } = require('./api/webhook');
 const { createLimits } = require('./actor-limits');
-const { createIndexNow } = require('openvibe-shared/indexnow');
+const { keyRoute } = require('openvibe-shared/indexnow');
 const openapi = require('./openapi');
 const pkg = require('../package.json');
 
@@ -52,13 +52,13 @@ function createApp({ config, db, store, engine, auth, outbox, purges, purger, sa
     // service has nothing to ping — only the key file is served at /<key>.txt, when INDEXNOW_KEY is
     // set. Mounted before the static handlers so nothing shadows it; an unset key means off, and a
     // malformed one (not 8-128 letters and digits) is logged and left off rather than stopping boot.
-    let indexnow = { enabled: false };
-    try {
-        indexnow = createIndexNow({ host: config.baseUrl, key: config.indexnow.key, log });
-    } catch (err) {
-        log.warn(`[indexnow] INDEXNOW_KEY ignored, key file not served: ${err.message}`);
+    if (config.indexnow.key) {
+        try {
+            keyRoute(app, config.indexnow.key, { host: config.baseUrl, log });
+        } catch (err) {
+            log.warn(`[indexnow] INDEXNOW_KEY ignored, key file not served: ${err.message}`);
+        }
     }
-    if (indexnow.enabled) app.use(indexnow.keyFile);
 
     // This site's own pinned copy of the OpenVibe Frame's browser files (openvibe-shared/serve).
     app.use('/shared', require('openvibe-shared/serve').handler());

@@ -106,6 +106,9 @@ t('GET /<key>.txt: the IndexNow key file answers when INDEXNOW_KEY is set', asyn
         assert.strictEqual(r.status, 200);
         assert.match(r.headers.get('content-type'), /text\/plain/);
         assert.strictEqual(r.text, key);
+        const head = await request(on.base, 'HEAD', `/${key}.txt`);
+        assert.strictEqual(head.status, 200);
+        assert.strictEqual(head.text, '');
         // Another path is not the key file.
         const other = await request(on.base, 'GET', '/not-the-key.txt');
         assert.strictEqual(other.status, 404);
