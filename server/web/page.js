@@ -37,17 +37,19 @@ const NETWORK = 'https://openvibe.network';
 const CF_BEACON = 'https://static.cloudflareinsights.com', CF_REPORT = 'https://cloudflareinsights.com';
 // The Events realtime stream: release notifications (release-watch's EventSource, openvibe-shared 1.17).
 const EVENTS = 'https://openvibe.events';
+// The navbar's Messages count (OpenVibe.Chat /api/dm/unread, openvibe-shared 4.130.0).
+const CHAT = 'https://openvibe.chat';
 const shell = require('openvibe-shared/shell');
 const showcase = require('openvibe-shared/showcase');
 const { DEFAULT_EVENT_OWNERS } = require('../config');
 const frame = require('openvibe-shared/frame');
 // One place: the search itself. What shipped is the footer's Updates link on every site (Shared 4.22), and the
 // OpenVibe menu by the logo lists every site.
-const LINKS = [{ label: 'Search', href: '/', icon: 'fa-magnifying-glass' }];
+const LINKS = [{ label: 'Search', href: '/', icon: 'search' }];
 // The shell options every page shares: the navbar it boots and the noscript nav and footer it renders.
 const FRAME = {
     name: SITE_NAME, lang: 'en', navLinks: LINKS,
-    navbar: { service: 'search', apiBase: NETWORK, links: LINKS },
+    navbar: { service: 'search', apiBase: NETWORK, sessionUrl: '/auth/me', loginUrl: '/auth/login?next={path}', logoutUrl: '/auth/logout?next={url}', silentLogin: '/auth/login?silent=1&next={url}', links: LINKS },
     footer: { service: 'search', variant: 'compact', updates: '/updates' },
 };
 const FOOTER = { service: 'search', variant: 'compact', mount: '#ov-footer', brandName: SITE_NAME, updates: '/updates' };
@@ -58,7 +60,7 @@ const FOOTER_INIT = `window.addEventListener('DOMContentLoaded', function () { t
 // them by hash and still has no 'unsafe-inline'.
 const sha256 = (js) => `'sha256-${require('crypto').createHash('sha256').update(js, 'utf8').digest('base64')}'`;
 const INLINE = [...shell.scripts(FRAME).matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]).concat(FOOTER_INIT);
-const CSP = `default-src 'none'; script-src 'self' ${NETWORK} ${CF_BEACON} ${INLINE.map(sha256).join(' ')}; connect-src 'self' ${NETWORK} ${CF_REPORT} ${EVENTS}; style-src 'self' 'unsafe-inline' ${NETWORK}; img-src 'self' data: https:; manifest-src 'self'; frame-src ${NETWORK}; form-action 'self' ${NETWORK}; base-uri 'none'; frame-ancestors 'none'`;
+const CSP = `default-src 'none'; script-src 'self' ${NETWORK} ${CF_BEACON} ${INLINE.map(sha256).join(' ')} 'inline-speculation-rules'; connect-src 'self' ${NETWORK} https://openvibe.media ${CF_REPORT} ${EVENTS} ${CHAT}; style-src 'self' 'unsafe-inline' ${NETWORK}; img-src 'self' data: https:; font-src 'self' ${NETWORK}; manifest-src 'self'; media-src 'self' blob: https:; frame-src ${NETWORK} ${CHAT}; form-action 'self' ${NETWORK}; base-uri 'none'; frame-ancestors 'none'`;
 const ICON_LINKS = require('openvibe-shared/app-icon').headTags({ site: 'network', iconBase: `${NETWORK}/assets` }).split('\n').filter((l) => l.startsWith('<link') && !/rel="manifest"/.test(l)).join('\n');
 
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -82,6 +84,8 @@ const TEXT_INDEX = [
     'GET    /?q=                                                   search page (HTML)',
     'GET    /api/v1/search?q=&owner=&type=&facet.<key>=&cursor=   query (anonymous: public only)',
     'GET    /api/v1/suggest?q=                                     title suggestions',
+    'GET    /api/v1/search/code?q=&lang=&repo=&licence=&limit=     code search (GitHub, Sourcegraph, our forge)',
+    'POST   /api/v1/search/code/deep                               cited code answer (signed in, metered AI)',
     'GET    /api/v1/documents/:owner/:type/:id                     one document the caller may see',
     'GET    /api/v1/saved-searches, POST, GET/DELETE /:id, GET /:id/results   saved searches (signed in)',
     'PUT    /api/v1/documents/:owner/:type/:id                     index (owner, search.document.write)',
@@ -116,7 +120,8 @@ function robotsTxt(origin) {
         '# openvibe.search automated-consumer policy: search engines and AI crawlers may read the front',
         '# page and the update log. Result pages carry their own X-Robots-Tag: noindex, and the API, the',
         '# Events webhook and owner writes are not for crawling.',
-        seo.robotsTxt({ sitemaps: [`${origin}/sitemap.xml`], allow: ['/$', '/updates'], disallow: ['/?', '/api/', '/internal/'] }),
+        seo.robotsTxt({ sitemaps: [`${origin}/sitemap.xml`], allow: ['/$', '/updates'], disallow: ['/?', '/api/', '/internal/', '/console'], costly: ['/?'] }),   // a query runs the engines (quota)
+        `# Agent manifest: ${origin}/.well-known/agent.json`,
     ].join('\n');
 }
 
@@ -125,23 +130,26 @@ function llmsTxt(origin) {
     return seo.llmsTxt({
         name: SITE_NAME,
         summary: `The search service of the OpenVibe network: one permission-aware index over what the network's services have published. ${SITE_DESCRIPTION}`,
-        details: 'The index holds only what the services have sent so far (Alpha: it is young). Anonymous callers see public, published, indexable documents only; a browser with an ov_token cookie also gets that person\'s own restricted matches. Private, draft and deleted documents are never listed or returned, and a document that is removed or made private leaves the results at once. Result pages are noindex; this file lists pages and public endpoints only, never a person\'s saved searches or the owner API.',
+        details: 'The index holds only what the services have sent so far (Alpha: it is young). Anonymous callers see public, published, indexable documents only; a browser with an ov_token cookie also gets that person\'s own restricted matches. Private, draft and deleted documents are never listed or returned, and a document that is removed or made private leaves the results at once. Result pages are noindex; this file lists pages and public endpoints only, never a person\'s saved searches or the owner API. MCP server: POST https://search.openvibe.network/mcp (JSON-RPC 2.0): agents call openvibe_search and openvibe_search_providers.',
+        markdown: true,
+        base: origin,
         sections: [
             { title: 'Pages', links: [
                 { title: 'Search', url: `${origin}/`, note: 'the search page; ?q= and ?owner=/?type= search, results are noindex' },
-                { title: 'What shipped', url: `${origin}/updates`, note: "the site's update log" },
             ] },
-            { title: 'Machine-readable', links: [
+            // A JSON API is what an agent came for, not something to skip (AGT-5 review).
+            { title: 'API', links: [
                 { title: 'Search API', url: `${origin}/api/v1/search?q=`, note: 'JSON results; anonymous = public documents only' },
                 { title: 'Suggest API', url: `${origin}/api/v1/suggest?q=`, note: 'title suggestions (JSON)' },
-                { title: 'Sitemap', url: `${origin}/sitemap.xml` },
-                { title: 'robots.txt', url: `${origin}/robots.txt` },
-                { title: 'Release', url: `${origin}/release.json`, note: 'the deployed release manifest (JSON)' },
             ] },
-            { title: 'The network', links: [
-                { title: 'OpenVibe.Network', url: 'https://openvibe.network/', note: 'accounts and the network directory' },
-                { title: 'Source', url: 'https://github.com/OpenVibers/OpenVibe.Search' },
-            ] },
+        ],
+        optional: [
+            { title: 'What shipped', url: `${origin}/updates`, note: "the site's update log" },
+            { title: 'Sitemap', url: `${origin}/sitemap.xml` },
+            { title: 'robots.txt', url: `${origin}/robots.txt` },
+            { title: 'Release', url: `${origin}/release.json`, note: 'the deployed release manifest (JSON)' },
+            { title: 'OpenVibe.Network', url: 'https://openvibe.network/', note: 'accounts and the network directory' },
+            { title: 'Source', url: 'https://github.com/OpenVibers/OpenVibe.Search' },
         ],
     });
 }
@@ -170,6 +178,8 @@ function llmsFullTxt(origin) {
             { title: 'Public JSON endpoints', pages: [
                 { title: 'Search API', url: `${origin}/api/v1/search?q=`, text: 'JSON results; anonymous callers see public, published, indexable documents only.' },
                 { title: 'Suggest API', url: `${origin}/api/v1/suggest?q=`, text: 'JSON title suggestions for the given prefix.' },
+                { title: 'Code search API', url: `${origin}/api/v1/search/code?q=`, text: 'Merged, de-duplicated code results from GitHub, Sourcegraph public and OpenVibe Git; public code only.' },
+                { title: 'Deep code search API', url: `${origin}/api/v1/search/code/deep`, text: 'A cited answer over code for a signed-in person, using two metered AI runs (POST).' },
                 { title: 'Health', url: `${origin}/api/health`, text: 'Liveness: status, service and version (JSON).' },
                 { title: 'Readiness', url: `${origin}/api/ready`, text: 'Readiness of the database and the optional dependencies (JSON).' },
                 { title: 'Release', url: `${origin}/release.json`, text: 'The deployed release manifest (JSON).' },
@@ -216,17 +226,27 @@ const SOURCES = {
     'media-hub': ['OpenVibe.Video', 'Videos people upload and record, with AI captions.'],
     food: ['OpenVibe.Food', 'Budget recipes, costed from the food list.'],
     bot: ['OpenVibe.Bot', 'The robots you can drive from a browser, and how to connect each.'],
+    shoes: ['OpenVibe.Shoes', 'Shoe models with every store\'s price, the history and the size curve.'],
+    tours: ['OpenVibe.Tours', 'Places to see, cities and self-guided walks, from OpenStreetMap and Wikivoyage.'],
+    meme: ['OpenVibe.Meme', 'Running jokes, catchphrases and memes, with where each one started.'],
+    exchange: ['OpenVibe.Exchange', 'Themes, templates and add-ons people share, with their permissions and licence.'],
+    report: ['OpenVibe.Report', 'The Rundown: what streamers talked about, topic by topic.'],
+    design: ['OpenVibe.Design', 'Icons and themes for every OpenVibe site, free to download.'],
 };
 const ICON_OF = { sources: 'docs', 'media-hub': 'video' };
 // What a count of each kind is called on the front page ("10,621 job listings"); a kind not named here is "documents".
 const KIND_WORDS = {
     'work/job': ['job listing', 'job listings'], 'community/paste': ['paste', 'pastes'], 'community/thread': ['forum thread', 'forum threads'],
     'reviews/entity': ['place or product', 'places and products'], 'rent/city': ['rental city page', 'rental city pages'], 'rent/homes_city': ['homes city page', 'homes city pages'],
-    'live/vod': ['recorded stream', 'recorded streams'], 'live/clip': ['clip', 'clips'], 'live/channel': ['channel', 'channels'], 'host/tld': ['domain ending', 'domain endings'],
+    'live/vod': ['recorded stream', 'recorded streams'], 'live/clip': ['clip', 'clips'], 'live/channel': ['channel', 'channels'], 'live/doc': ['guide', 'guides'], 'host/tld': ['domain ending', 'domain endings'],
     'host/plan': ['hosting plan', 'hosting plans'], 'host/provider': ['hosting provider', 'hosting providers'], 'tools/tool': ['tool', 'tools'], 'coupons/coupon': ['coupon', 'coupons'],
     'coupons/merchant': ['store', 'stores'], 'help/article': ['help article', 'help articles'], 'blog/post': ['blog post', 'blog posts'], 'inventory/definition': ['item', 'items'],
     'quest/quest': ['quest', 'quests'], 'bot/model': ['robot model', 'robot models'], 'wiki/page': ['wiki page', 'wiki pages'], 'news/story': ['story', 'stories'],
     'deals/offer': ['deal', 'deals'], 'games/world': ['creator world', 'creator worlds'], 'media-hub/video': ['video', 'videos'], 'food/recipe': ['recipe', 'recipes'],
+    'shoes/shoe': ['shoe model', 'shoe models'],
+    'tours/place': ['place to see', 'places to see'], 'tours/city': ['travel city', 'travel cities'], 'tours/route': ['self-guided walk', 'self-guided walks'],
+    'meme/entry': ['meme', 'memes'], 'exchange/listing': ['shared listing', 'shared listings'],
+    'report/topic': ['Rundown topic', 'Rundown topics'], 'design/icon': ['icon', 'icons'], 'design/theme': ['theme', 'themes'],
 };
 const fmt = (n) => Number(n).toLocaleString('en-US');
 const kindWords = (owner, type, n) => { const w = KIND_WORDS[`${owner}/${type}`]; return `${fmt(n)} ${w ? w[n === 1 ? 0 : 1] : n === 1 ? 'document' : 'documents'}`; };
@@ -248,7 +268,7 @@ const FAQ = [
     ['What does OpenVibe.Search search?', 'What the OpenVibe sites publish: jobs, streams and clips, blog posts, forum threads, hosting plans, coupons, places and products, rental cities, tools, help articles, quests and more. Each site sends its documents as it publishes them.'],
     ['Does it show anything private?', 'Never to anyone who should not see it. Signed out, you see public, published documents only. Private, draft and deleted documents are never listed, and a document that is removed or made private leaves the results at once.'],
     ['How fresh are the results?', 'A document is indexed when its site publishes or changes it, through OpenVibe.Events, so new jobs, streams and posts show up within moments.'],
-    ['Can I be told about new results?', 'Yes. Save a search while signed in (POST /api/v1/saved-searches) and OpenVibe.Network sends you one notification when new matches appear.'],
+    ['Can I be told about new results?', 'Yes. Save a search while signed in (POST /api/v1/saved-searches) and OpenVibe.Network sends you one notification when new matches appear. To watch the whole web instead, save it with "scope": "web" (or ask your agent on OpenVibe.Actor to watch the web for you): once a day it searches the web and tells you only about results it has not shown you before. Your saved searches and watches are at /saved, each with Remove.'],
     ['Can my app use it?', 'Yes. GET /api/v1/search answers JSON with no account for public documents, and openvibe-sdk/search wraps it, with suggestions and filters by site, type and facet.'],
     ['Why is a result missing?', 'The index holds what the sites have sent so far. A site adds its documents as it publishes them, so some older pages are not in it yet.'],
 ];
@@ -258,8 +278,19 @@ main .sc-hero, main .sc-sec { padding-left: 0; padding-right: 0; }
 main .sc-hero { padding-top: 16px; }
 main .sc-hero h1 { font-size: clamp(30px, 6vw, 44px); }
 main .sc-hero + form { margin-top: 20px; }
+main .sc-hero .sc-hero-aside .fs-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* On a phone the four numbers are two rows of two, all visible without a sideways rail. */
+@media (max-width: 600px) {
+  main .sc-hero .sc-hero-aside .fs-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; overflow: visible; margin: 0; padding: 0 0 2px; }
+  main .sc-hero .sc-hero-aside .fs-stats li { min-width: 0; padding: 10px 12px; }
+  main .sc-hero .sc-hero-aside .fs-stats b { font-size: 22px; }
+}
+main .sc-hero .sc-part-of, main .sc-part-of { margin-top: 28px; }
 main .sc-sec { margin-top: 40px; }
 main.front { max-width: 1080px; }
+/* The shared hero draws its aura past the right edge (openvibe-shared showcase, .sc-hero-vis at right:-54px), which
+   makes a phone page ~44px wider than the screen. Clip the page on this axis only; vertical scrolling is untouched. */
+main.front { overflow-x: clip; }
 main.front > form { max-width: 760px; }
 .sc-eyebrow { color: color-mix(in srgb, var(--accent-light, #60a5fa) 45%, var(--text-primary)); }
 .fs-try { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: -6px 0 0; padding: 0; list-style: none; font-size: .9rem; color: var(--muted); }
@@ -270,7 +301,8 @@ main.front > form { max-width: 760px; }
 .fs-stats li { display: grid; gap: 2px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--bg-secondary); overflow-wrap: normal; }
 .fs-stats b { font-size: 28px; line-height: 1.1; letter-spacing: -.02em; }
 .fs-stats span { font-size: .85rem; color: var(--muted); }
-.fs-shelves { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); }
+/* Positioned: their hidden labels (.sr-only) are absolute and would land past the last off-screen shelf. */
+.fs-shelves { position: relative; display: grid; gap: 14px; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); }
 .fs-shelf { min-width: 0; padding: 14px 16px 6px; border: 1px solid var(--line); border-radius: 16px; background: var(--bg-secondary); }
 .fs-shelf-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .fs-shelf-head h3 { margin: 0 0 6px; font-size: 1rem; }
@@ -288,6 +320,37 @@ main.front .sc-code { grid-template-columns: minmax(0, 1fr); }
 main.front .sc-steps { grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 @media (max-width: 520px) { main.front .sc-code pre { white-space: pre-wrap; overflow-wrap: anywhere; } .fs-shelf li:nth-child(n+4) { display: none; } }
+/* Phones (2026-10-29): a taste and a door. The shelves are one row that scrolls sideways and the sources two (every one
+   is still there); the code folds under its heading; the questions are closed. */
+.fs-fold { border: 1px solid var(--line); border-radius: 16px; background: var(--bg-secondary); }
+.fs-fold > summary { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 56px; padding: 0 18px; cursor: pointer; list-style: none; }
+.fs-fold > summary::-webkit-details-marker { display: none; }
+.fs-fold > summary h2 { margin: 0; }
+.fs-fold > summary span { color: var(--muted); font-weight: 600; font-size: .86rem; }
+.fs-fold > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: 16px; }
+main .fs-fold .sc-sec { margin: 0; padding: 0 18px 18px; max-width: none; }
+.fs-qa > summary { list-style: none; cursor: pointer; }
+.fs-qa > summary::-webkit-details-marker { display: none; }
+.fs-qa > summary h3::after { content: '+'; float: right; margin-left: 10px; color: var(--muted); font-weight: 400; }
+.fs-qa[open] > summary h3::after { content: '\\2212'; }
+@media (max-width: 599px) {
+  .fs-shelves, #sources .sc-grid { display: grid; grid-auto-flow: column; grid-template-columns: none; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: none; gap: 10px; margin-left: -16px; margin-right: -16px; padding: 0 16px 4px; scroll-padding-inline: 16px; }
+  .fs-shelves { grid-auto-columns: 84%; }
+  #sources .sc-grid { grid-template-rows: repeat(2, auto); grid-auto-columns: 78%; }
+  .fs-shelves::-webkit-scrollbar, #sources .sc-grid::-webkit-scrollbar { display: none; }
+  .fs-shelves > *, #sources .sc-grid > * { min-width: 0; scroll-snap-align: start; }
+  .fs-fold > summary span { display: none; }
+}
+
+/* Touch targets on phones (fleet audit, 2026-10-29): touch pointers only. */
+@media (pointer: coarse) {
+  .fs-try a { min-height: 44px; display: inline-flex; align-items: center; }
+  details.fs-qa > summary, .fs-qa > summary { min-height: 44px; }
+  .fs-shelf-head a { position: relative; display: inline-block; }
+  .fs-shelf-head a::after { content: ''; position: absolute; left: 0; right: 0; top: -12px; bottom: -12px; }
+  .fs-shelf > a { position: relative; display: inline-block; }
+  .fs-shelf > a::after { content: ''; position: absolute; left: 0; right: 0; top: -10px; bottom: -10px; }
+}
 </style>`;
 function frontShowcase(owners = DEFAULT_EVENT_OWNERS, data = null) {
     // With the index's numbers: the sources that hold public documents, most first, each with what it holds. Without
@@ -301,31 +364,31 @@ function frontShowcase(owners = DEFAULT_EVENT_OWNERS, data = null) {
 /** The front page's data sections: the numbers, the shelves of newest documents, the API and the questions. */
 function frontSections(data) {
     const stats = data ? [[data.total, 'public documents'], [data.sources, 'sites sending'], [data.kinds, 'kinds of document'], [data.week, 'added or updated this week']].filter(([n]) => n > 0) : [];
-    const statRow = stats.length ? `<section class="sc-sec fs-stats-sec" aria-label="The index in numbers"><ul class="fs-stats">${stats.map(([n, label]) => `<li><b>${esc(fmt(n))}</b><span>${esc(label)}</span></li>`).join('')}</ul></section>` : '';
+    const statList = stats.length ? `<ul class="fs-stats" aria-label="The index in numbers" tabindex="0">${stats.map(([n, label]) => `<li><b>${esc(fmt(n))}</b><span>${esc(label)}</span></li>`).join('')}</ul>` : '';
+    const statRow = statList ? `<section class="sc-sec fs-stats-sec">${statList}</section>` : '';
     const shelves = data && data.shelves.length ? `<section class="sc-sec" aria-labelledby="h-new"><h2 id="h-new">New on the network</h2>
 <p class="sc-lede">The newest public documents of each kind, as they reached the index.</p>
 <div class="fs-shelves">${data.shelves.map((sh) => `<section class="fs-shelf" aria-labelledby="h-${esc(sh.owner)}-${esc(sh.type)}"><div class="fs-shelf-head"><h3 id="h-${esc(sh.owner)}-${esc(sh.type)}">${esc(sh.title)}</h3><a href="/?owner=${encodeURIComponent(sh.owner)}&amp;type=${encodeURIComponent(sh.type)}">More<span class="sr-only"> ${esc(sh.title.toLowerCase())}</span></a></div>
 <ul>${sh.items.map((it) => { const href = safeHref(it.url); const d = dateOf(it.date); return `<li>${href ? `<a href="${esc(href)}">${esc(it.title || 'Untitled')}</a>` : esc(it.title || 'Untitled')}${d ? `<span>${esc((SOURCES[sh.owner] || [sh.owner])[0])} · ${d}</span>` : `<span>${esc((SOURCES[sh.owner] || [sh.owner])[0])}</span>`}</li>`; }).join('')}</ul></section>`).join('')}</div></section>` : '';
-    const api = showcase.code({
-        id: 'api',
-        title: 'Search from your own code',
+    const api = '<section class="sc-sec" id="api" aria-labelledby="h-api"><details class="fs-fold"><summary><h2 id="h-api">Search from your own code</h2><span>curl and openvibe-sdk</span></summary>' + showcase.code({
         lede: 'The same index as JSON. Signed out you get public documents; with a person\'s token, also what that person may see.',
         samples: [
             { label: 'Search (curl, no token)', lang: 'sh', code: 'curl "https://search.openvibe.network/api/v1/search?q=raspberry+pi&limit=5"\n\n# One site and kind, newest first\ncurl "https://search.openvibe.network/api/v1/search?owner=work&type=job"' },
             { label: 'JavaScript (openvibe-sdk)', lang: 'js', code: "import { createClient } from 'openvibe-sdk/core';\nimport { createSearchClient } from 'openvibe-sdk/search';\n\nconst search = createSearchClient(createClient());\nconst { results } = await search.query('raspberry pi', { limit: 5 });\nconst { suggestions } = await search.suggest('rasp');" },
         ],
-    });
+    }) + '</details></section>';
     const faq = `<section class="sc-sec" id="faq" aria-labelledby="h-faq"><h2 id="h-faq">Questions</h2>
-<div class="fs-faq">${FAQ.map(([q, a]) => `<div class="fs-qa"><h3>${esc(q)}</h3><p>${esc(a)}</p></div>`).join('')}</div></section>`;
-    return { statRow, shelves, api, faq };
+<div class="fs-faq">${FAQ.map(([q, a], i) => `<details class="fs-qa"${i === 0 ? ' open' : ''}><summary><h3>${esc(q)}</h3></summary><p>${esc(a)}</p></details>`).join('')}</div></section>`;
+    return { statList, statRow, shelves, api, faq };
 }
 
 // ownHeading: the body brings its own <h1> (the update log), so the search page's heading and lede stay out.
-function layout({ title, q, owner, type, body, noindex, canonical, jsonLd, front = false, ownHeading = false, after = '', description = SITE_DESCRIPTION }) {
+function layout({ title, q, owner, type, body, noindex, canonical, jsonLd, front = false, ownHeading = false, after = '', description = SITE_DESCRIPTION, heroAside = '', compact = false }) {
     const url = noindex ? undefined : canonical;
     return shell.page({
         ...FRAME,
         title, description, canonical: url, jsonLd,
+        agentLayer: !noindex,
         robots: noindex ? 'noindex, nofollow' : 'index, follow, max-image-preview:large, max-snippet:-1',
         // The AI summary (and its WebPage JSON-LD) only where the page may be indexed, like the rest of the JSON-LD.
         ...(noindex ? {} : { summary: SITE_DESCRIPTION, url }),
@@ -350,7 +413,10 @@ main { max-width: 760px; margin: 0 auto; padding: 24px 16px 48px; }
 h1 { font-size: 1.4rem; margin: 0 0 4px; }
 .lede { color: var(--muted); margin: 0 0 20px; }
 form { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
-input[type=search] { flex: 1 1 260px; min-width: 0; padding: 10px 12px; font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 8px; }
+/* The field's edge and its focus ring read at 3:1, light themes too (12-09, UI note #438, Codex's light-theme walk: under
+   Cloud the edge, --border, was 1.31:1 and the focus ring 1.60:1 against the page). */
+input[type=search] { flex: 1 1 260px; min-width: 0; padding: 10px 12px; font: inherit; color: inherit; background: transparent; border: 1px solid color-mix(in srgb, var(--muted) 70%, var(--bg)); border-radius: 8px; }
+input[type=search]:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 button { padding: 10px 16px; font: inherit; border: 0; border-radius: 8px; background: var(--accent-strong, #1d4ed8); color: var(--on-accent-strong, #fff); cursor: pointer; }
 ol { list-style: none; padding: 0; margin: 0; }
 li { padding: 14px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
@@ -358,30 +424,75 @@ li a.t { color: var(--accent); font-size: 1.05rem; text-decoration: none; }
 li a.t:hover { text-decoration: underline; }
 .meta { color: var(--muted); font-size: .85rem; }
 .snip { margin: 4px 0 0; }
-mark { background: var(--mark); color: inherit; }
+/* Result pages (2026-11-01): a compact heading, a row of sites to narrow to, and results that say where they come from. */
+.h-compact { font-size: 1rem; margin: 0 0 12px; }
+.h-compact a { color: var(--muted); text-decoration: none; }
+.h-compact a:hover { color: var(--fg); }
+main.results form { margin-bottom: 12px; }
+.r-filter { display: flex; gap: 8px; overflow-x: auto; margin: 0 -16px 4px; padding: 2px 16px 8px; scrollbar-width: none; overscroll-behavior-x: contain; }
+.r-filter::-webkit-scrollbar { display: none; }
+.chip { flex: none; display: inline-flex; align-items: center; min-height: 36px; padding: 0 14px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: .875rem; font-weight: 600; text-decoration: none; white-space: nowrap; }
+.chip:hover { color: var(--fg); border-color: var(--accent); }
+.chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chip.on { color: var(--fg); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+/* A finger's target (12-13, Codex's UI note #848 at 390 px: All sites, Tours and Work hit 36 px; Search is 46). */
+@media (pointer: coarse) { .chip { min-height: 44px; } }
+ol.res > li { padding: 18px 0; }
+.r-src { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; font-size: .8125rem; line-height: 1.3; color: var(--muted); }
+.r-ic { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 7px; font-size: .75rem; font-weight: 800; color: color-mix(in srgb, var(--accent) 75%, var(--fg)); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.r-ic--ov { border-radius: 50%; background: none; color: var(--accent); }
+.r-ic--ov svg { width: 24px; height: 24px; display: block; }
+.r-ic--ov .ovi-bg { fill: currentColor; opacity: .12; }
+.r-ic--ov .ovi-ring { fill: none; stroke: currentColor; stroke-width: 3; opacity: .36; }
+.r-ic--ov .ovi-comet, .r-ic--ov .ovi-prog { display: none; }
+.r-ic--ov .ovi-glyph { fill: none; stroke: var(--fg); stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
+.r-ic--ov .ovi-glyph--solid { fill: var(--fg); stroke: none; }
+.r-site { font-weight: 650; color: var(--fg); }
+.r-kind::before, .r-vis::before { content: '·'; margin-right: 8px; }
+.r-src time { margin-left: auto; font-variant-numeric: tabular-nums; }
+.r-vis { text-transform: capitalize; }
+ol.res a.t, ol.res span.t { display: block; margin-top: 8px; font-size: 1.0625rem; font-weight: 600; line-height: 1.35; color: color-mix(in srgb, var(--accent) 80%, var(--fg)); }
+ol.res .snip { margin-top: 4px; font-size: .9375rem; line-height: 1.5; color: color-mix(in srgb, var(--fg) 80%, var(--bg)); }
+/* The match highlight follows the reader's theme, not the device's dark mode: --mark came from prefers-color-scheme, so
+   Daylight on a dark-mode phone drew dark olive behind dark text (2026-11-01). A translucent yellow reads on both. */
+mark { background: color-mix(in srgb, #facc15 40%, transparent); color: inherit; border-radius: 2px; }
+ol.res mark { background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--fg); font-weight: 600; padding: 0 1px; }
 .empty, .note { color: var(--muted); }
 .more { display: inline-block; margin-top: 16px; color: var(--accent); }
 .page-note { margin-top: 40px; color: var(--muted); font-size: .85rem; }
 .page-note a { color: inherit; }
+.saved h1 { margin: 8px 0 6px; font-size: 1.5rem; }
+.saved-list { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 10px; }
+.saved-row { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--fg) 14%, transparent); border-radius: 14px; }
+.saved-main { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.saved-main a { font-weight: 650; color: color-mix(in srgb, var(--accent) 80%, var(--fg)); overflow-wrap: anywhere; }
+.saved-meta { color: var(--muted); font-size: .85rem; }
+.saved-row form { margin: 0; }
+.saved-remove { min-height: 44px; padding: 0 14px; border-radius: 10px; border: 1px solid color-mix(in srgb, var(--fg) 18%, transparent); background: transparent; color: var(--fg); font: inherit; cursor: pointer; }
+.saved-remove:hover { border-color: color-mix(in srgb, #ef4444 60%, transparent); color: #ef4444; }
 </style>`,
         ].join('\n'),
         body: `<div id="navbar-mount"></div>
-<main id="main"${front ? ' class="front"' : ''}>
+<main id="main"${front ? ' class="front"' : compact ? ' class="results"' : ''}>
 ${front ? showcase.hero({
         eyebrow: 'OpenVibe.Search · part of OpenVibe Services',
         title: 'Search the', accent: 'OpenVibe network',
         lede: 'Jobs, streams, clips, blog posts, hosting plans, coupons, places, tools and help from every OpenVibe site, in one index. Alpha: it holds what the sites have sent so far.',
-    }) + '<section class="sc-sec sc-part-of"><p class="sc-note">Part of <a href="https://openvibe.services/">OpenVibe Services</a>: the building blocks every OpenVibe product runs on, with one console, one account and one SDK.</p></section>' : ownHeading ? '' : `<h1><a href="/" style="color:inherit;text-decoration:none">OpenVibe.Search</a></h1>
+        // The index's own numbers beside the heading (2026-11-01): the generic aura left a tall empty band between the
+        // heading and the search box on a desktop.
+        ...(heroAside ? { html: heroAside } : {}),
+    }) : ownHeading ? '' : compact ? `<h1 class="h-compact"><a href="/">OpenVibe.Search</a></h1>` : `<h1><a href="/" style="color:inherit;text-decoration:none">OpenVibe.Search</a></h1>
 <p class="lede">Search what the OpenVibe network's services have published. Alpha: the index holds only what they have sent so far.</p>`}
 <form method="get" action="/" role="search">
 <input type="search" name="q" value="${esc(q)}" maxlength="500" placeholder="Search the network" aria-label="Search terms" autocomplete="off">
 ${owner ? `<input type="hidden" name="owner" value="${esc(owner)}">` : ''}${type ? `<input type="hidden" name="type" value="${esc(type)}">` : ''}<button type="submit">Search</button>
 </form>
-${front ? `<ul class="fs-try" aria-label="Try a search"><li>Try:</li>${EXAMPLES.map((e) => `<li><a href="/?q=${encodeURIComponent(e).replace(/%20/g, '+')}">${esc(e)}</a></li>`).join('')}</ul>` : ''}
+${front ? `<ul class="fs-try" aria-label="Try a search"><li>Try:</li>${EXAMPLES.map((e) => `<li><a href="/?q=${encodeURIComponent(e).replace(/%20/g, '+')}">${esc(e)}</a></li>`).join('')}</ul>
+<section class="sc-sec sc-part-of"><p class="sc-note">Part of <a href="https://openvibe.services/">OpenVibe Services</a>: the building blocks every OpenVibe product runs on, with one console, one account and one SDK.</p></section>` : ''}
 ${body}
 ${after}
 <section class="page-note">
-<p>Private, draft and deleted documents are never shown. A document that is removed or made private leaves these results at once.
+<p>${compact ? 'Alpha: the index holds only what the sites have sent so far. ' : ''}Private, draft and deleted documents are never shown. A document that is removed or made private leaves these results at once.
 JSON API: <a href="/api/v1/search?q=${encodeURIComponent(q || '')}">/api/v1/search</a>.
 Source: <a href="https://github.com/OpenVibers/OpenVibe.Search">OpenVibers/OpenVibe.Search</a>.</p>
 </section>
@@ -390,29 +501,140 @@ Source: <a href="https://github.com/OpenVibers/OpenVibe.Search">OpenVibers/OpenV
     });
 }
 
+// ── A result (2026-11-01 design) ──
+// Each result says where it comes from first (the site, as a monogram tile in the theme's accent, its name, the kind of
+// document and the day), then the title, then a line that adds something: the matched passage, or the document's own
+// summary where the match is only the title (a snippet that repeats the title said nothing new).
+const plainText = (h) => String(h || '').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/\s+/g, ' ').trim();
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** "Oct 24", with the year when it is not this year ("Oct 24, 2025"); UTC, like the rest of the page. */
+function shortDate(iso, now = Date.now()) {
+    const t = Date.parse(iso || '');
+    if (!Number.isFinite(t)) return '';
+    const d = new Date(t);
+    const y = d.getUTCFullYear();
+    return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}${y === new Date(now).getUTCFullYear() ? '' : `, ${y}`}`;
+}
+const siteName = (owner) => (SOURCES[owner] ? SOURCES[owner][0] : owner);
+const siteShort = (owner) => siteName(owner).replace(/^OpenVibe\./, '');
+// Each result is marked with its site's own ring icon (openvibe-shared/ov-icons, the icons the network's menus and
+// cards use), still: the comet and progress arcs are hidden here. A site the ring set does not know keeps its letter.
+const ovIcons = require('openvibe-shared/ov-icons');
+const RESULT_ICON = new Map();
+function resultIcon(owner) {
+    if (!RESULT_ICON.has(owner)) {
+        const key = ICON_OF[owner] || owner;
+        RESULT_ICON.set(owner, ovIcons.resolve(key) !== 'ov' ? `<span class="r-ic r-ic--ov" aria-hidden="true">${ovIcons.svg(key)}</span>` : null);
+    }
+    return RESULT_ICON.get(owner) || `<span class="r-ic" aria-hidden="true">${esc(siteShort(owner).charAt(0).toUpperCase())}</span>`;
+}
+const kindOf = (owner, type) => {
+    const w = KIND_WORDS[`${owner}/${type}`];
+    const k = w ? w[0] : String(type || '').replace(/[_-]+/g, ' ');
+    return k.charAt(0).toUpperCase() + k.slice(1);
+};
+const words = (s) => plainText(s).toLowerCase().split(/[^\p{L}\p{N}$.]+/u).filter((w) => w.length > 1);
+/** The matched passage, unless it mostly repeats the title (then the document's own summary says more). */
+function snippetOf(r) {
+    const snip = words(r.snippet_html);
+    const title = new Set(words(r.title));
+    const inTitle = snip.filter((w) => title.has(w)).length;
+    const repeatsTitle = !snip.length || inTitle / snip.length >= 0.5;
+    if (!repeatsTitle) return r.snippet_html;
+    return r.summary ? esc(r.summary) : '';
+}
 function resultsHtml(results) {
-    return `<ol>${results.map((r) => {
+    return `<ol class="res">${results.map((r) => {
         const href = safeHref(r.canonical_url);
         const title = esc(r.title || `${r.owner}/${r.type}/${r.id}`);
-        const date = dateOf(r.published_at || r.updated_at);
-        return `<li>${href ? `<a class="t" href="${esc(href)}">${title}</a>` : `<span class="t">${title}</span>`}
-<div class="meta">${esc(r.owner)} · ${esc(r.type)}${date ? ` · ${date}` : ''}${r.visibility !== 'public' ? ` · ${esc(r.visibility)}` : ''}</div>
-${r.snippet_html ? `<p class="snip">${r.snippet_html}</p>` : r.summary ? `<p class="snip">${esc(r.summary)}</p>` : ''}</li>`;
+        const iso = r.published_at || r.updated_at || '';
+        const date = shortDate(iso);
+        const snip = snippetOf(r);
+        return `<li>
+<div class="r-src">${resultIcon(r.owner)}<span class="r-site">${esc(siteName(r.owner))}</span><span class="r-kind">${esc(kindOf(r.owner, r.type))}</span>${date ? `<time datetime="${esc(iso)}">${date}</time>` : ''}${r.visibility !== 'public' ? `<span class="r-vis">${esc(r.visibility)}</span>` : ''}</div>
+${href ? `<a class="t" href="${esc(href)}">${title}</a>` : `<span class="t">${title}</span>`}
+${snip ? `<p class="snip">${snip}</p>` : ''}</li>`;
     }).join('\n')}</ol>`;
+}
+
+/** The sites in these results, as links that narrow the search to one (and one that widens it again). */
+function filterRow({ q, owner, type, results }) {
+    const owners = [...new Set([...(owner ? [owner] : []), ...results.map((r) => r.owner)])].filter(Boolean).slice(0, 10);
+    if (owners.length < 2 && !owner) return '';
+    const link = (o) => { const u = new URLSearchParams(); if (q) u.set('q', q); if (o) u.set('owner', o); if (type) u.set('type', type); return `/?${u.toString()}`; };
+    const chip = (o, label) => `<a class="chip${(o || '') === (owner || '') ? ' on' : ''}" href="${esc(link(o))}"${(o || '') === (owner || '') ? ' aria-current="page"' : ''}>${esc(label)}</a>`;
+    return `<nav class="r-filter" aria-label="Narrow to one site">${chip('', 'All sites')}${owners.map((o) => chip(o, siteShort(o))).join('')}</nav>`;
+}
+
+// The page a browser gets for a path nothing serves: the site's own Frame, a way back, and no clue
+// about what was asked for. An API client keeps the problem document (server/app.js).
+function renderNotFound({ origin }) {
+    const host = String(origin).replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+    return shell.page({
+        ...FRAME,
+        title: `Page not found · ${SITE_NAME}`,
+        description: `There is no page at this address on ${host}.`,
+        robots: 'noindex, nofollow',
+        head: [
+            '<meta name="color-scheme" content="light dark">',
+            ICON_LINKS,
+            `<link rel="stylesheet" href="${ovServe.url(showcase.STYLESHEET)}">`,
+            `<link rel="stylesheet" href="${ovServe.url('kit.css')}">`,
+            `<script>${FOOTER_INIT}</script>`,
+            `<style>
+body{margin:0;background:var(--bg-primary,#fff);color:var(--text-primary,#1a1a1a);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{padding:0 16px}
+</style>`,
+        ].join('\n'),
+        // The shared not-found card (12-13, the owner, of a not-found page on a phone: "the button styles are lame, need icons,
+        // and the overall layout and design for these kinda pages needs overhaul").
+        body: `<div id="navbar-mount"></div>
+<main id="main">
+${require('openvibe-shared/kit').gone({
+        status: 404, title: 'Page not found', icon: 'link-off',
+        text: `There is no page at this address on ${host}. The link may be old or mistyped.`,
+        actions: [{ href: '/', label: `${SITE_NAME} home`, icon: 'search' }, { href: '/saved', label: 'Saved searches', icon: 'list' }, { href: '/updates', label: 'What shipped', icon: 'clock' }],
+        search: { action: '/', name: 'q', placeholder: 'Search OpenVibe', label: 'Search OpenVibe' },
+        report: { href: `https://openvibe.help/tickets/new?site=${host}`, label: 'Report a broken link' },
+    })}
+</main>`,
+    });
 }
 
 /** baseUrl (config.baseUrl) names the canonical URL of the pages that may be indexed: the front page and /updates.
  *  newestPublic() reads the newest content time among the public indexable documents (the sitemap's real
  *  lastmod); releasedAt is the deployed release's date (/updates' lastmod). */
-function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network', newestPublic = null, releasedAt = null, owners = DEFAULT_EVENT_OWNERS, frontData = null }) {
+/** One saved search as a row of the /saved page: what it is, what it watches, when it last ran, and Remove. */
+function savedRow(s) {
+    const web = s.scope === 'web';
+    const when = web ? s.web_checked_at : s.last_run_at;
+    const what = web ? 'Watching the web, once a day' : 'OpenVibe pages, new matches';
+    const run = web ? `https://openvibe.exchange/search?q=${encodeURIComponent(s.q)}` : `/?q=${encodeURIComponent(s.q || '')}${s.filters && s.filters.owner ? `&owner=${encodeURIComponent(s.filters.owner)}` : ''}`;
+    return `<li class="saved-row"><div class="saved-main"><a href="${esc(run)}">${esc(s.name || s.q || 'Saved search')}</a>`
+        + `<span class="saved-meta">${esc(what)}${when ? ` · last checked ${esc(String(when).slice(0, 16).replace('T', ' '))} UTC` : ' · not checked yet'}</span></div>`
+        + `<form method="post" action="/saved/${esc(s.id)}/delete"><button type="submit" class="saved-remove">Remove</button></form></li>`;
+}
+
+function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network', newestPublic = null, releasedAt = null, owners = DEFAULT_EVENT_OWNERS, frontData = null, saved = null }) {
     const origin = String(baseUrl).replace(/\/+$/, '');
     const router = express.Router();
+    // Markdown twin requests and the agent manifest go to openvibe-shared/agent-layer, mounted after this router:
+    // .md paths, ?format=markdown, an explicit text/markdown preference, and the manifest's own path (any other
+    // /.well-known/ file stays this router's, exactly as security.txt does on Chat).
+    router.use((req, res, next) => {
+        const p = String(req.path || '');
+        if (p === '/.well-known/agent.json' || p.endsWith('.md') || (req.query && req.query.format === 'markdown')
+            || req.accepts(['html', 'text/markdown']) === 'text/markdown') return next('router');
+        return next();
+    });
 
     // What shipped on OpenVibe.Search: the shared update log every OpenVibe site has.
     router.get('/updates', (_req, res) => {
         res.setHeader('Content-Security-Policy', CSP);
         res.setHeader('X-Frame-Options', 'DENY');
         res.setHeader('Cache-Control', cache.htmlHeaders({ maxAge: 60 }));
+        // This page has a Markdown twin (/updates.md), so its header names it, as the head tags do.
+        res.setHeader('Link', seo.linkHeaderTags(`${origin}/updates`, `${origin}/llms.txt`).header);
         res.type('html').send(layout({ title: 'What shipped on OpenVibe.Search', q: '', owner: '', type: '', ownHeading: true, body: frame.updatesBody({ service: 'search', siteName: 'OpenVibe.Search' }) + `<script src="${ovServe.url('shipped.js')}" defer></script>`, canonical: `${origin}/updates` }));
     });
 
@@ -439,8 +661,48 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
         res.type('application/xml').set('Cache-Control', cache.htmlHeaders({ maxAge: 3600 })).send(sitemapXml(origin, { indexLastmod, releasedAt }));
     });
 
+    // Your saved searches and web watches (plan AD.34 item 6): what each watches, when it last ran, and Remove. Saved by
+    // the API, an agent's watch_web or the Exchange's "Watch for new results"; this is where a person sees and ends them.
+    async function personOf(req) {
+        try { const v = await auth.viewer(req); return v && v.subject && String(v.subject).startsWith('usr_') ? v.subject : null; } catch { return null; }
+    }
+    router.get('/saved', async (req, res, next) => {
+        try {
+            res.setHeader('Content-Security-Policy', CSP);
+            res.setHeader('X-Frame-Options', 'DENY');
+            res.setHeader('Cache-Control', cache.htmlHeaders({ private: true }));
+            res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+            const subject = await personOf(req);
+            let body;
+            if (!subject || !saved) {
+                body = `<section class="saved"><h1>Your saved searches</h1><p class="note">Sign in to see your saved searches and the searches that watch the web for you.</p><p><a class="more" href="/auth/login?next=%2Fsaved">Sign in</a></p></section>`;
+            } else {
+                const list = await saved.list(subject);
+                const watches = list.filter((s) => s.scope === 'web').length;
+                body = `<section class="saved"><h1>Your saved searches</h1>`
+                    + `<p class="note">${list.length ? `${list.length} saved${watches ? `, ${watches} watching the web (at most ${saved.maxWebPerSubject})` : ''}. A web watch searches once a day and tells you only about results it has not shown you before.` : 'Nothing saved yet. Ask your agent on OpenVibe.Actor to watch the web for something, or use Watch for new results on OpenVibe.Exchange\'s search.'}</p>`
+                    + (list.length ? `<ul class="saved-list">${list.map(savedRow).join('')}</ul>` : '')
+                    + (req.query.removed === '1' ? '<p class="note" role="status">Removed.</p>' : '')
+                    + '</section>';
+            }
+            res.type('html').send(layout({ title: 'Your saved searches · OpenVibe.Search', q: '', owner: '', type: '', ownHeading: true, body, noindex: true, canonical: `${origin}/saved` }));
+        } catch (err) { next(err); }
+    });
+    router.post('/saved/:id/delete', async (req, res, next) => {
+        try {
+            // A cookie-authenticated change must come from this site.
+            if (req.get('origin') !== origin) return res.status(403).type('text/plain').send('A change must come from this site.');
+            const subject = await personOf(req);
+            if (!subject || !saved) return res.redirect(303, '/auth/login?next=%2Fsaved');
+            await saved.remove(subject, req.params.id);
+            res.redirect(303, '/saved?removed=1');
+        } catch (err) { next(err); }
+    });
+
     router.get('/', async (req, res, next) => {
-        const wantsHtml = /\btext\/html\b/.test(String(req.get('accept') || ''));
+        // The text index is for a client that asks for plain text. bingbot and GPTBot say "*/*" and get the page (2026-12-06).
+        const accept = String(req.get('accept') || '');
+        const wantsHtml = /\btext\/html\b/.test(accept) || !/\btext\/plain\b/.test(accept);
         res.setHeader('Cache-Control', cache.htmlHeaders({ private: true }));
         res.setHeader('Vary', 'Accept, Cookie');
         if (!wantsHtml) return res.type('text/plain').send(TEXT_INDEX);
@@ -466,15 +728,15 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
         // With the index's numbers and shelves (server/web/front-data.js), read only for the plain front page.
         const data = !searching && frontData ? await frontData.read() : null;
         const front = frontSections(data);
-        let body = front.statRow + front.shelves + frontShowcase(owners, data) + '<p class="note">Filters: <code>?owner=wiki</code>, <code>?type=page</code>.</p>';
+        let body = front.shelves + frontShowcase(owners, data) + '<p class="note">Filters: <code>?owner=wiki</code>, <code>?type=page</code>.</p>';
         const after = front.api + front.faq + frame.shipped({ service: 'search', title: 'Recently shipped on OpenVibe.Search' });
         let status = 200;
         if (searching) {
             try {
                 const out = await searcher.run({ text: q, query: { ...(owner ? { owner } : {}), ...(type ? { type } : {}) }, viewer: viewer || ANONYMOUS, cursor });
                 body = out.results.length
-                    ? resultsHtml(out.results)
-                    : `<p class="empty">${cursor ? 'No more results.' : `Nothing found for “${esc(q)}”${owner || type ? ' with these filters' : ''}. Try fewer or different words, clear a filter, or start from the front page.`}</p>${cursor ? '' : `<p><a href="/">Clear search</a> · <a href="/updates">What is indexed</a></p>`}`;
+                    ? filterRow({ q, owner, type, results: out.results }) + resultsHtml(out.results)
+                    : `<p class="empty">${cursor ? 'No more results.' : 'Nothing found. The index is young: services add documents as they publish them. <a href="/">Clear the search</a> and try fewer words.'}</p>`;
                 if (out.next_cursor) {
                     const u = new URLSearchParams();
                     if (q) u.set('q', q);
@@ -492,10 +754,30 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
         // JSON-LD only where the page may be indexed: the plain front page, never a result page.
         const isFront = !searching && status === 200;
         const jsonLd = isFront ? homeJsonLd(origin, data) : null;
-        res.status(status).type('html').send(layout({ title: q ? `${q} · OpenVibe.Search` : isFront ? FRONT_TITLE : 'OpenVibe.Search', q, owner, type, body, noindex: searching, canonical: `${origin}/`, jsonLd, front: isFront, after: isFront ? after : '' }));
+        const twinParams = new URLSearchParams();
+        if (q) twinParams.set('q', q);
+        if (owner) twinParams.set('owner', owner);
+        if (type) twinParams.set('type', type);
+        if (cursor) twinParams.set('cursor', cursor);
+        const twinCanonical = `${origin}/${twinParams.toString() ? `?${twinParams.toString()}` : ''}`;
+        res.setHeader('Link', seo.linkHeaderTags(twinCanonical, `${origin}/llms.txt`).header);
+        res.status(status).type('html').send(layout({ title: q ? `${q} · OpenVibe.Search` : isFront ? FRONT_TITLE : 'OpenVibe.Search', q, owner, type, body, noindex: searching, canonical: `${origin}/`, jsonLd, front: isFront, compact: searching, after: isFront ? after : '', heroAside: isFront ? front.statList : '' }));
+    });
+
+    // A browser asking for a page nothing serves gets the site's own 404 page; an API path, another
+    // method or a client that does not accept HTML keeps the problem document (server/app.js).
+    router.use((req, res, next) => {
+        if (req.path.startsWith('/api/') || req.path.startsWith('/internal/')) return next();
+        if (req.method !== 'GET' || req.accepts(['application/json', 'text/html']) !== 'text/html') return next();
+        res.status(404);
+        res.setHeader('Content-Security-Policy', CSP);
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+        return res.type('html').send(renderNotFound({ origin }));
     });
 
     return router;
 }
 
-module.exports = { pageRouter, setRelease, TEXT_INDEX, robotsTxt, llmsTxt, llmsFullTxt, sitemapXml, homeJsonLd };
+module.exports = { pageRouter, setRelease, TEXT_INDEX, robotsTxt, llmsTxt, llmsFullTxt, sitemapXml, homeJsonLd, kindOf };
