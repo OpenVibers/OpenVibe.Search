@@ -2,8 +2,8 @@
 // What search.openvibe.network tells an agent about itself (openvibe-shared/agent-layer): /.well-known/agent.json.
 // The public pages are the search page (front, and results for anonymous callers) and the update log; the JSON
 // API is /api/v1, its OpenAPI 3.1 document is /openapi.json (server/openapi.js), and the Search Fabric is an MCP server
-// at /mcp (server/api/mcp.js: two read-only tools, anonymous or with a Network token). No separate documentation page
-// is published, so none is named.
+// at /mcp (server/api/mcp.js: two read-only tools, anonymous or with a Network token).
+// Services publishes the human Search API reference from OpenVibe.Contracts.
 module.exports = {
     id: 'search',
     name: 'OpenVibe.Search',
@@ -12,6 +12,7 @@ module.exports = {
     site: 'search.openvibe.network',
     api: '/api/v1',
     openapi: '/openapi.json',
+    docs: 'https://openvibe.services/docs/api/search',
     mcp: { url: '/mcp' },
     policy: {
         auth: ['none', 'Network OIDC'],
