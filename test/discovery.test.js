@@ -106,6 +106,9 @@ t('GET /<key>.txt: the IndexNow key file answers when INDEXNOW_KEY is set', asyn
         assert.strictEqual(r.status, 200);
         assert.match(r.headers.get('content-type'), /text\/plain/);
         assert.strictEqual(r.text, key);
+        const head = await request(on.base, 'HEAD', `/${key}.txt`);
+        assert.strictEqual(head.status, 200);
+        assert.strictEqual(head.text, '');
         // Another path is not the key file.
         const other = await request(on.base, 'GET', '/not-the-key.txt');
         assert.strictEqual(other.status, 404);
@@ -142,6 +145,7 @@ t('the agent layer: manifest, twins, and the pages that name them', async () => 
     assert.deepStrictEqual(d.policy.auth, ['none', 'Network OIDC']);
     // The OpenAPI document and the MCP server it names are the ones this service answers (AGT-2).
     assert.strictEqual(d.openapi, 'https://search.openvibe.network/openapi.json');
+    assert.strictEqual(d.docs, 'https://openvibe.services/docs/api/search');
     assert.deepStrictEqual([d.mcp.url, d.mcp.transport], ['https://search.openvibe.network/mcp', 'streamable-http']);
     const init = await request(svc.base, 'POST', '/mcp', { body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } } });
     assert.strictEqual(init.status, 200, 'the named MCP endpoint answers an initialize');
