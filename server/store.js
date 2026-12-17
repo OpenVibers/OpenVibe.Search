@@ -19,6 +19,7 @@ function createStore({ db, engine, outbox, purges = null, now = () => Date.now()
     const st = {
         get: db.prepare('SELECT * FROM documents WHERE owner = ? AND type = ? AND id = ?'),
         byRid: db.prepare('SELECT * FROM documents WHERE rid = ?'),
+        byRids: db.prepare('SELECT * FROM documents WHERE rid = ANY(?::bigint[])'),
         insert: db.prepare(`INSERT INTO documents (owner, type, id, revision, deleted, visibility, publication_state, exposure,
             index_decision, noindex_reasons, canonical_url, title, language, published_at, updated_at, sort_at, doc, hash, via, event_id, indexed_at)
             VALUES (@owner, @type, @id, @revision, @deleted, @visibility, @publication_state, @exposure,
@@ -183,6 +184,15 @@ function createStore({ db, engine, outbox, purges = null, now = () => Date.now()
         return row ? { row, doc: JSON.parse(row.doc) } : null;
     }
 
+    // A bounded candidate set, keyed by rid: SQL row order is not ranking order.
+    async function byRids(rids) {
+        const found = new Map();
+        if (rids.length) {
+            for (const row of await st.byRids.all(rids)) found.set(row.rid, { row, doc: JSON.parse(row.doc) });
+        }
+        return found;
+    }
+
     /** Reconciliation page for an owner: (type, id, revision, deleted, hash) by insertion order. */
     async function ownerPage(owner, { type = null, after = 0, limit = 500 } = {}) {
         const rows = await st.ownerPage.all({ owner, type, after, limit: limit + 1 });
@@ -223,7 +233,7 @@ function createStore({ db, engine, outbox, purges = null, now = () => Date.now()
         return row ? Number(row.n) : 0;
     }
 
-    return { apply, remove, get, byRid, ownerPage, counts, newestPublic, publicCoverage, publicIndexedSince, EXPOSURE_NAME };
+    return { apply, remove, get, byRid, byRids, ownerPage, counts, newestPublic, publicCoverage, publicIndexedSince, EXPOSURE_NAME };
 }
 
 module.exports = { createStore, EXPOSURE_NAME };
