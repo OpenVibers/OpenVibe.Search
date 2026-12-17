@@ -279,11 +279,10 @@ main .sc-hero { padding-top: 16px; }
 main .sc-hero h1 { font-size: clamp(30px, 6vw, 44px); }
 main .sc-hero + form { margin-top: 20px; }
 main .sc-hero .sc-hero-aside .fs-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-/* On a phone the numbers are one sideways rail, so the search box stays in the first screen. */
+/* On a phone the four numbers are two rows of two, all visible without a sideways rail. */
 @media (max-width: 600px) {
-  main .sc-hero .sc-hero-aside .fs-stats { display: flex; gap: 8px; overflow-x: auto; scrollbar-width: none; margin: 0 -16px; padding: 0 16px 2px; }
-  main .sc-hero .sc-hero-aside .fs-stats::-webkit-scrollbar { display: none; }
-  main .sc-hero .sc-hero-aside .fs-stats li { flex: 0 0 auto; min-width: 132px; padding: 10px 14px; }
+  main .sc-hero .sc-hero-aside .fs-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; overflow: visible; margin: 0; padding: 0 0 2px; }
+  main .sc-hero .sc-hero-aside .fs-stats li { min-width: 0; padding: 10px 12px; }
   main .sc-hero .sc-hero-aside .fs-stats b { font-size: 22px; }
 }
 main .sc-hero .sc-part-of, main .sc-part-of { margin-top: 28px; }
