@@ -279,6 +279,8 @@ main .sc-hero { padding-top: 16px; }
 main .sc-hero h1 { font-size: clamp(30px, 6vw, 44px); }
 main .sc-hero + form { margin-top: 20px; }
 main .sc-hero .sc-hero-aside .fs-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* Keyboard focus on the shared source and feature cards: a real ring, not only the shared border-colour shift. */
+main a.sc-card:focus-visible, main a.sc-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* On a phone the four numbers are two rows of two, all visible without a sideways rail. */
 @media (max-width: 600px) {
   main .sc-hero .sc-hero-aside .fs-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; overflow: visible; margin: 0; padding: 0 0 2px; }
