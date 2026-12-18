@@ -761,7 +761,7 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
                 const out = await searcher.run({ text: q, query: { ...(owner ? { owner } : {}), ...(type ? { type } : {}) }, viewer: viewer || ANONYMOUS, cursor });
                 body = out.results.length
                     ? filterRow({ q, owner, type, results: out.results }) + resultsHtml(out.results)
-                    : `<p class="empty">${cursor ? 'No more results.' : 'Nothing found. The index is young: services add documents as they publish them.'}</p>`;
+                    : `<p class="empty">${cursor ? 'No more results.' : 'Nothing found. The index is young: services add documents as they publish them. <a href="/">Clear the search</a> and try fewer words.'}</p>`;
                 if (out.next_cursor) {
                     const u = new URLSearchParams();
                     if (q) u.set('q', q);
