@@ -125,9 +125,22 @@ function robotsTxt(origin) {
     ].join('\n');
 }
 
+function commandLine(origin) {
+    return `## Command line
+
+Public search results, API paths, release and Markdown with curl and jq:
+
+\`\`\`sh
+curl -fsS "${origin}/api/v1/search?q=fixture" | jq '.results | map({title, canonical_url})'
+curl -fsS "${origin}/openapi.json" | jq '.paths | keys | length'
+curl -fsS "${origin}/release.json" | jq '{service, release}'
+curl -fsS -H "Accept: text/markdown" "${origin}/" | head -20
+\`\`\``;
+}
+
 /** /llms.txt: what this site is, its public pages and its public machine-readable endpoints. */
 function llmsTxt(origin) {
-    return seo.llmsTxt({
+    const llms = seo.llmsTxt({
         name: SITE_NAME,
         summary: `The search service of the OpenVibe network: one permission-aware index over what the network's services have published. ${SITE_DESCRIPTION}`,
         details: 'The index holds only what the services have sent so far (Alpha: it is young). Anonymous callers see public, published, indexable documents only; a browser with an ov_token cookie also gets that person\'s own restricted matches. Private, draft and deleted documents are never listed or returned, and a document that is removed or made private leaves the results at once. Result pages are noindex; this file lists pages and public endpoints only, never a person\'s saved searches or the owner API. MCP server: POST https://search.openvibe.network/mcp (JSON-RPC 2.0): agents call openvibe_search and openvibe_search_providers.',
@@ -141,6 +154,10 @@ function llmsTxt(origin) {
             { title: 'API', links: [
                 { title: 'Search API', url: `${origin}/api/v1/search?q=`, note: 'JSON results; anonymous = public documents only' },
                 { title: 'Suggest API', url: `${origin}/api/v1/suggest?q=`, note: 'title suggestions (JSON)' },
+                { title: 'OpenAPI 3.1 document', url: `${origin}/openapi.json`, note: 'the public Search API' },
+                { title: 'Agent descriptor', url: `${origin}/.well-known/agent.json`, note: 'API, OpenAPI, MCP and policy' },
+                { title: 'MCP servers', url: `${origin}/.well-known/mcp.json`, note: "Search's MCP server and the OpenVibe network MCP server" },
+                { title: 'The OpenVibe network for agents', url: 'https://openvibe.network/agents', note: 'every site and tool, MCP tools and CLI recipes' },
             ] },
         ],
         optional: [
@@ -152,6 +169,9 @@ function llmsTxt(origin) {
             { title: 'Source', url: 'https://github.com/OpenVibers/OpenVibe.Search' },
         ],
     });
+    return llms.includes('\n## Optional\n')
+        ? llms.replace('\n## Optional\n', `\n${commandLine(origin)}\n\n## Optional\n`)
+        : `${llms}\n${commandLine(origin)}`;
 }
 
 /**
@@ -167,6 +187,8 @@ function llmsFullTxt(origin) {
         base: origin,
         maxBytes: 512 * 1024,
         sections: [
+            // Recipes first so the 512 KiB truncation drops pages, never the command line.
+            { title: 'Command line', pages: [{ title: 'curl and jq recipes', url: `${origin}/llms.txt`, text: commandLine(origin).replace(/^## Command line\n\n/, '') }] },
             { title: 'Public routes', pages: [
                 { title: 'Search page', url: `${origin}/`, text: 'The HTML search page; ?q=, ?owner= and ?type= search. Result pages are noindex.' },
                 { title: 'What shipped', url: `${origin}/updates`, text: "This site's update log." },
@@ -279,6 +301,8 @@ main .sc-hero { padding-top: 16px; }
 main .sc-hero h1 { font-size: clamp(30px, 6vw, 44px); }
 main .sc-hero + form { margin-top: 20px; }
 main .sc-hero .sc-hero-aside .fs-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* Keyboard focus on the shared source and feature cards: a real ring, not only the shared border-colour shift. */
+main a.sc-card:focus-visible, main a.sc-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* On a phone the four numbers are two rows of two, all visible without a sideways rail. */
 @media (max-width: 600px) {
   main .sc-hero .sc-hero-aside .fs-stats { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; overflow: visible; margin: 0; padding: 0 0 2px; }
@@ -618,12 +642,13 @@ function savedRow(s) {
 function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network', newestPublic = null, releasedAt = null, owners = DEFAULT_EVENT_OWNERS, frontData = null, saved = null }) {
     const origin = String(baseUrl).replace(/\/+$/, '');
     const router = express.Router();
-    // Markdown twin requests and the agent manifest go to openvibe-shared/agent-layer, mounted after this router:
-    // .md paths, ?format=markdown, an explicit text/markdown preference, and the manifest's own path (any other
-    // /.well-known/ file stays this router's, exactly as security.txt does on Chat).
+    // Markdown twin requests and the agent manifest/MCP card go to openvibe-shared/agent-layer, mounted after this
+    // router: .md paths, ?format=markdown, an explicit text/markdown preference, and the manifest/MCP paths (any
+    // other /.well-known/ file stays this router's, exactly as security.txt does on Chat).
     router.use((req, res, next) => {
         const p = String(req.path || '');
-        if (p === '/.well-known/agent.json' || p.endsWith('.md') || (req.query && req.query.format === 'markdown')
+        const agentPath = p === '/.well-known/agent.json' || p === '/.well-known/mcp.json' || p === '/.well-known/mcp';
+        if (agentPath || p.endsWith('.md') || (req.query && req.query.format === 'markdown')
             || req.accepts(['html', 'text/markdown']) === 'text/markdown') return next('router');
         return next();
     });
