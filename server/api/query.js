@@ -161,19 +161,17 @@ function titleOrCategoryMatch(doc, match) {
     const head = match.words[match.words.length - 1];
     return tokens.some((t) => wordMatches(t, head));
 }
-async function dealsOrder(fused, { match, store }) {
+function dealsOrder(fused, match) {
     if (!match || !match.words.length) return fused;
-    const rows = new Map();
-    for (const hit of fused) rows.set(hit.rid, await store.byRid(hit.rid));
     const tierOf = (hit) => {
-        const found = rows.get(hit.rid);
+        const found = hit.found;
         if (found && titleOrCategoryMatch(found.doc, match)) return 0;
         return hit.ranks && hit.ranks.keyword != null ? 1 : 2;
     };
     return fused
         .map((hit, i) => ({ hit, i, tier: tierOf(hit) }))
         .sort((a, b) => a.tier - b.tier || a.i - b.i)
-        .map(({ hit }) => ({ ...hit, found: rows.get(hit.rid) }));
+        .map(({ hit }) => hit);
 }
 
 // ── A plain query's order (11-01) ──────────────────────────────────────────────────────────────
@@ -265,7 +263,11 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
         // with no near document and no keyword hit answers nothing rather than its nearest strangers.
         const floor = config.query.vectorMaxDistance;
         const near = vectorHits.filter((h) => !(Number(h.distance) > floor));
-        return fuseRrf(keyword.hits, near).map((h) => ({ ...h, snip: snips.get(h.rid) }));
+        const fused = fuseRrf(keyword.hits, near);
+        // Hydrate at most 100 + 100 candidates once for this pass, including Deals. A missing
+        // row is a known miss (null), not an invitation to query it again during ranking.
+        const rows = await store.byRids(fused.map((h) => h.rid));
+        return fused.map((h) => ({ ...h, snip: snips.get(h.rid), found: rows.get(h.rid) || null }));
     }
 
     /** One page for a word query (every word, or any with relaxed): hybrid when vectors are there, keyword else. */
@@ -283,7 +285,7 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
             // A plain query's tiers: site first, then title > summary > body, thin VODs last within a tier.
             fused = await rankOrder(fused, { match, store });
             // Deals: the product the person asked for (its title or category) beats a description-only match.
-            if (filters.owner === 'deals') fused = await dealsOrder(fused, { match, store });
+            if (filters.owner === 'deals') fused = dealsOrder(fused, match);
             let consumed = after ? after.offset : 0;
             let lastRid = after ? after.rid : null;
             for (let i = consumed; i < fused.length && results.length < limit; i++) {

@@ -366,4 +366,49 @@ t('ranking: a site query and title tier survive RRF, and a page keeps one title 
     }
 });
 
+// One fused list can have 200 candidates; neither ordering pass should fetch them one at a time.
+t('hybrid Deals loads one batch per pass, handles missing rows and rechecks visibility on the next request', async () => {
+    const vectors = new FakeVectors();
+    const svc = await boot({ vectorStore: vectors, embeddingClient: fakeEmbeddings() });
+    const query = svc.db.query;
+    try {
+        const item = (id, title) => doc({ owner: 'deals', type: 'offer', id, title, canonical_url: 'https://openvibe.deals/d/' + id });
+        const game = item('game', 'Game');
+        const board = { ...item('board', 'Foldable'), facets: { category: 'Keyboards' } };
+        await svc.store.apply({ ...game, body: 'Keyboard controls' });
+        await svc.store.apply(board);
+        const rid = await ridMap(svc.db);
+        vectors.hits = [{ rid: rid.game, distance: 0.1 }, { rid: rid.board + 100, distance: 0.12 }, { rid: rid.board, distance: 0.15 }];
+
+        let reads = 0;
+        svc.db.query = (sql, params) => {
+            if (typeof sql === 'string' && /FROM documents WHERE rid\b/i.test(sql)) reads++;
+            return query(sql, params);
+        };
+        const url = '/api/v1/search?q=keyboard&owner=deals&limit=10';
+        const first = await request(svc.base, 'GET', url);
+        assert.strictEqual(first.status, 200, first.text);
+        assert.deepStrictEqual(first.body.results.map((x) => x.id), ['board', 'game']);
+        assert.deepStrictEqual(first.body.results[0].ranks, { keyword: null, vector: 3 });
+        assert.strictEqual(reads, 1, 'one candidate read for both ordering passes');
+
+        await svc.store.apply({ ...board, revision: 2, visibility: 'private', acl: { subjects: ['usr_test'] } });
+        reads = 0;
+        const second = await request(svc.base, 'GET', url);
+        assert.strictEqual(second.status, 200, second.text);
+        assert.deepStrictEqual(second.body.results.map((x) => x.id), ['game'], 'a stale vector is not a visibility grant');
+        assert.strictEqual(reads, 1, 'no cross-request row cache');
+
+        vectors.hits = [];
+        reads = 0;
+        const empty = await request(svc.base, 'GET', '/api/v1/search?q=nothingmatches');
+        assert.strictEqual(empty.status, 200, empty.text);
+        assert.deepStrictEqual(empty.body.results, []);
+        assert.strictEqual(reads, 0, 'an empty candidate list needs no document read');
+    } finally {
+        svc.db.query = query;
+        await svc.stop();
+    }
+});
+
 t.run();
