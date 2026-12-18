@@ -20,7 +20,7 @@ t('boot', async () => {
     await svc.store.apply(doc({ id: 'prv', visibility: 'private', acl: { subjects: [alice] }, title: 'Kestrel private diary', body: 'kestrel' }));
     await svc.store.apply(doc({ id: 'drf', visibility: 'draft', title: 'Kestrel draft', body: 'kestrel' }));
     for (let i = 0; i < 25; i++) await svc.store.apply(doc({ id: `many${i}`, title: `Heron sighting ${i}`, body: 'heron' }));
-    for (let i = 0; i < 20; i++) await svc.store.apply(doc({ id: `egret${i}`, title: `Egret count ${i}`, body: 'egret' }));
+    for (let i = 0; i < 21; i++) await svc.store.apply(doc({ id: `egret${i}`, title: `Egret count ${i}`, body: 'egret' }));
     await svc.store.apply(doc({ id: 'osp', title: 'Osprey notes', summary: 'Field notes', body: 'An osprey dives for fish at dawn near the kestrel boxes on the river', canonical_url: 'https://openvibe.wiki/p/osprey' }));
 });
 
@@ -172,6 +172,7 @@ t('paging with More results, filters carried along, and an honest empty state', 
     const e1 = await html('/?q=egret&owner=wiki');
     const eMore = /<a class="more" href="\/\?([^"]+)">/.exec(e1.text);
     assert.ok(eMore, 'a next-page link for the exact first page');
+    for (let i = 0; i < 21; i++) await svc.store.remove('wiki', 'page', `egret${i}`);
     const ep = await html(`/?${eMore[1].replace(/&amp;/g, '&')}`);
     assert.strictEqual((ep.text.match(/Egret count \d+/g) || []).length, 0, 'the exhausted tail has no results');
     assert.match(ep.text, /No more results\./);
