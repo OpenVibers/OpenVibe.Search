@@ -170,6 +170,8 @@ t('paging with More results, filters carried along, and an honest empty state', 
     assert.ok(!titles(p2.text).some(x => titles(p1.text).includes(x)));
     const none = await html('/?q=nothingmatcheszzz');
     assert.match(none.text, /Nothing found/);
+    assert.match(none.text, /Clear the search/);
+    assert.match(none.text, /<a href="\/">Clear the search<\/a>/);
     const bad = await html('/?q=x&owner=Not%20Valid');
     assert.strictEqual(bad.status, 400);
     assert.match(bad.text, /owner is malformed/);
