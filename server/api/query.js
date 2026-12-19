@@ -424,7 +424,7 @@ function withViewer(auth, handler, limit = null) {
     };
 }
 
-function queryRouter({ config, store, engine, auth, limits, vectorStore = null, embeddings = null, searcher = createSearcher({ config, store, engine, vectorStore, embeddings }) }) {
+function queryRouter({ config, store, engine, auth, limits, fetchImpl = globalThis.fetch, vectorStore = null, embeddings = null, searcher = createSearcher({ config, store, engine, vectorStore, embeddings }) }) {
     const router = express.Router();
     const guarded = (limit, h) => withViewer(auth, h, limit);
 
@@ -433,6 +433,104 @@ function queryRouter({ config, store, engine, auth, limits, vectorStore = null, 
     // and a cross-site Authorization header would need a preflight this router does not grant, so what another site's
     // page can read is exactly what anonymous gets: public, published, indexable documents.
     router.get(['/api/v1/search', '/api/v1/suggest'], (req, res, next) => { res.set('Access-Control-Allow-Origin', '*'); next(); });
+
+    // ── Consent-aware media search (media brain item 163) ───────────────────────────────
+    // One query inside a Media object, across its transcript, sound events and markers:
+    // Search fronts Media's GET /v1/timelines/:objectId/search and forwards the caller's own
+    // credential, so the access/sharing/consent decision stays with Media (Search never expands
+    // or re-decides visibility). Anonymous callers get Media's public answer; nothing is cached.
+    const MEDIA_OBJECT_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{5,120}$/;
+    const MEDIA_KINDS = new Set(['transcript', 'sound', 'markers']);
+    const MEDIA_RESPONSE_MAX = 512 * 1024;
+    function mediaQuery(query) {
+        const object = one(query.object);
+        if (!object || !MEDIA_OBJECT_RE.test(String(object))) throw new QueryError('search.bad_query', 'object must be a Media object id');
+        const q = String(one(query.q) ?? '').trim();
+        if (!q || q.length > 120) throw new QueryError('search.bad_query', 'q must be 1..120 characters');
+        const params = new URLSearchParams();
+        params.set('q', q);
+        const rawKinds = one(query.kinds);
+        if (rawKinds != null && String(rawKinds) !== '') {
+            const kinds = String(rawKinds).split(',').map((x) => x.trim()).filter(Boolean);
+            if (!kinds.length || kinds.length > 3 || new Set(kinds).size !== kinds.length || kinds.some((k) => !MEDIA_KINDS.has(k))) {
+                throw new QueryError('search.bad_query', 'kinds must be transcript, sound or markers');
+            }
+            params.set('kinds', kinds.join(','));
+        }
+        for (const name of ['from', 'to']) {
+            const v = one(query[name]);
+            if (v == null || v === '') continue;
+            if (!/^[0-9]{1,16}$/.test(String(v))) throw new QueryError('search.bad_query', `${name} must be an integer`);
+            params.set(name, String(v));
+        }
+        const limit = one(query.limit);
+        if (limit != null && limit !== '') {
+            if (!/^[0-9]{1,3}$/.test(String(limit)) || Number(limit) < 1 || Number(limit) > 50) {
+                throw new QueryError('search.bad_query', 'limit must be between 1 and 50');
+            }
+            params.set('limit', String(limit));
+        }
+        return { object: String(object), params };
+    }
+    async function readMediaText(res) {
+        const len = Number(res.headers.get('content-length') || 0);
+        if (len > MEDIA_RESPONSE_MAX) throw new Error('too large');
+        if (res.body && typeof res.body.getReader === 'function') {
+            const reader = res.body.getReader();
+            const chunks = [];
+            let total = 0;
+            for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                total += value.byteLength;
+                if (total > MEDIA_RESPONSE_MAX) { try { await reader.cancel(); } catch { /* */ } throw new Error('too large'); }
+                chunks.push(Buffer.from(value));
+            }
+            return Buffer.concat(chunks).toString('utf8');
+        }
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length > MEDIA_RESPONSE_MAX) throw new Error('too large');
+        return buf.toString('utf8');
+    }
+    router.get('/api/v1/search/media', (req, res, next) => { res.set('Access-Control-Allow-Origin', '*'); next(); });
+    router.get('/api/v1/search/media', guarded(limits('search.query'), async (req, res, viewer) => {
+        const { object, params } = mediaQuery(req.query || {});
+        const base = String((config && config.mediaUrl) || '').replace(/\/+$/, '');
+        if (!base) return http.sendProblem(res, 503, 'search.media_unavailable', { detail: 'Media search is not configured', ctx: req.ov });
+        const target = `${base}/v1/timelines/${encodeURIComponent(object)}/search?${params.toString()}`;
+        const headers = { Accept: 'application/json' };
+        const authorization = String(req.get('Authorization') || '').trim();
+        if (authorization) headers.Authorization = authorization;
+        if (viewer && viewer.kind === 'service' && viewer.subject) headers['X-OV-Viewer-Subject'] = viewer.subject;
+        const timeoutMs = Math.max(500, Number(config && config.mediaTimeoutMs) || 5000);
+        let upstream;
+        try {
+            upstream = await fetchImpl(target, { method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs) });
+        } catch {
+            return http.sendProblem(res, 503, 'search.media_unavailable', { detail: 'Inside-media search is temporarily unavailable', ctx: req.ov });
+        }
+        let text = '';
+        try { text = await readMediaText(upstream); } catch {
+            return http.sendProblem(res, 503, 'search.media_unavailable', { detail: 'Inside-media search is temporarily unavailable', ctx: req.ov });
+        }
+        if (upstream.status === 200) {
+            let doc = null;
+            try { doc = JSON.parse(text); } catch { /* malformed upstream */ }
+            if (!doc || typeof doc !== 'object' || !Array.isArray(doc.matches) || typeof doc.object_id !== 'string') {
+                return http.sendProblem(res, 503, 'search.media_unavailable', { detail: 'Inside-media search returned an unexpected answer', ctx: req.ov });
+            }
+            return res.json(doc);
+        }
+        if (upstream.status === 400) {
+            let detail = 'invalid media search query';
+            try { const b = JSON.parse(text); detail = String((b && (b.detail || b.error)) || detail); } catch { /* */ }
+            throw new QueryError('search.bad_query', detail.slice(0, 300));
+        }
+        if (upstream.status === 401) return http.sendProblem(res, 401, 'token.invalid', { detail: 'Media refused the credential', ctx: req.ov });
+        if (upstream.status === 403 || upstream.status === 404) return http.sendProblem(res, 404, 'search.not_found', { detail: 'no such media object', ctx: req.ov });
+        return http.sendProblem(res, 503, 'search.media_unavailable', { detail: 'Inside-media search is temporarily unavailable', ctx: req.ov });
+    }));
+
 
     // Per-actor limits (server/actor-limits.js): queries and document reads take the defaults. Suggest
     // answers a search box as the person types, several requests a second, so it allows 300 a minute.

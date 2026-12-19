@@ -107,7 +107,7 @@ function createApp({ config, db, store, engine, auth, outbox, purges, purger, sa
     app.locals.trending = trending;
     app.use(trendingRouter({ trending, express }));
     app.use(documentsRouter({ store, auth, db, outbox, purges, limits }));
-    app.use(queryRouter({ config, store, engine, auth, searcher, limits }));
+    app.use(queryRouter({ config, store, engine, auth, searcher, limits, fetchImpl }));
     app.use(fabricRouter({ fabric, auth, limits }));
     // Code search over the hosted sources, and the owner console that switches them (server/code).
     if (codeRegistry && codeSearch && codeDeep) {

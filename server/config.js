@@ -78,6 +78,10 @@ function load(env = process.env) {
         // Identity: OpenVibe.Network signs service tokens (audience openvibe.search) and user JWTs; the
         // SDK's JWKS client fetches the keys from <networkInternalUrl>/api/.well-known/jwks.
         networkInternalUrl: strip(env.OV_NETWORK_INTERNAL_URL || 'http://127.0.0.1:4000'),
+        // Media timeline search (item 163): Search fronts Media's consent-aware object search; Media stays
+        // the access decision and sees the caller's own credential. Bounded timeout, never cached.
+        mediaUrl: strip(env.OV_MEDIA_URL || env.OV_MEDIA_INTERNAL_URL || 'http://127.0.0.1:4100'),
+        mediaTimeoutMs: int(env.SEARCH_MEDIA_TIMEOUT_MS, 5000),
         issuer: strip(env.OV_NETWORK_ISSUER || env.OV_NETWORK_URL || 'https://openvibe.network'),
         audience: 'openvibe.search',
         // A browser's user JWT is accepted when its aud contains one of these.

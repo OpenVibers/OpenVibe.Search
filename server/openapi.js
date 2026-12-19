@@ -90,6 +90,22 @@ route('get', '/suggest', {
     parameters: [query('q', str({ maxLength: 100 })), query('owner', owner), query('type', type), query('limit', integer({ minimum: 1, maximum: 20 }))],
     responses: { 200: json('Suggestions', { type: 'object', required: ['suggestions'], properties: { suggestions: arrayOf(ref('Suggestion')) } }), ...errors() },
 });
+route('get', '/search/media', {
+    operationId: 'searchMedia', summary: 'Search inside one Media object by its signals', tags: ['query'], security: ANONYMOUS,
+    description: 'Visible to any origin. Fronts Media\'s consent-aware search across a Media object\'s transcript, sound events and timeline markers; Access/sharing/consent stays Media\'s decision, made with the caller\'s own credential (anonymous sees public objects only; a user token adds its private objects; a delegated service token adds the named person via X-OV-Subject). Never cached; missing/unreadable objects answer 404 alike.',
+    parameters: [
+        query('object', str({ pattern: '^[A-Za-z0-9][A-Za-z0-9_.:-]{5,120}$', maxLength: 120 }), 'The Media object id or alias'),
+        query('q', str({ maxLength: 120 }), 'Words; every whitespace term must match'),
+        query('kinds', str(), 'Comma-separated: transcript, sound, markers (default all)'),
+        query('from', integer({ minimum: 0 }), 'Window start in elapsed milliseconds'), query('to', integer({ minimum: 0 }), 'Window end (exclusive)'),
+        query('limit', integer({ minimum: 1, maximum: 50 }), 'Maximum matches (default 20)'),
+    ],
+    responses: { 200: json('Matches inside the object and which tracks were available', { type: 'object', required: ['object_id', 'query', 'matches', 'truncated'], properties: {
+        object_id: str(), revision: nullable('string'), query: str(), from_ms: integer(), to_ms: integer(),
+        tracks: { type: 'object', additionalProperties: { type: 'object' } },
+        matches: arrayOf({ type: 'object', additionalProperties: true }), truncated: { type: 'boolean' },
+    } }), ...errors([400, 401, 403, 404, 429, 503]) },
+});
 route('get', '/documents/{owner}/{type}/{id}', {
     operationId: 'getDocument', summary: 'One document by its exact id', tags: ['query'], security: ANONYMOUS,
     description: 'A document the caller may not see and one that does not exist give the same 404. Nothing here returns an ACL, a draft, an unpublished or deleted document.',
