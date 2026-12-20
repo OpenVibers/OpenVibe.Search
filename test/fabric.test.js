@@ -264,26 +264,34 @@ t('freshness day drops an old dated result; filters.site keeps only that host', 
         assert.strictEqual(fresh.status, 200, fresh.text);
         assert.deepStrictEqual(fresh.body.results.map((x) => x.url), ['https://example.com/new']);
 
-        const site = await call('POST', '/api/v1/query', { body: { q: 'site check', scopes: ['web'], filters: { site: 'example.com' } } });
+        const site = await call('POST', '/api/v1/query', { body: { q: 'site check', scopes: ['web'], limit: 1, filters: { site: 'example.com' } } });
         assert.strictEqual(site.status, 200, site.text);
-        assert.deepStrictEqual(site.body.results.map((x) => x.url), ['https://example.com/kept']);
+        assert.deepStrictEqual(site.body.results.map((x) => x.url), ['https://example.com/kept'], 'site filter runs before the limit and fallback decisions');
     } finally {
         research = null;
     }
+});
+
+t('filters.site narrows the network scope before ranking and limit', async () => {
+    await svc.store.apply(doc({ id: 'sitefilter-wiki', title: 'Sitefilter wiki', body: 'sitefilter network words', canonical_url: 'https://openvibe.wiki/p/sitefilter' }));
+    await svc.store.apply(doc({ id: 'sitefilter-blog', title: 'Sitefilter blog', body: 'sitefilter network words', canonical_url: 'https://openvibe.blog/p/sitefilter' }));
+    const r = await call('POST', '/api/v1/query', { body: { q: 'sitefilter', scopes: ['network'], limit: 1, filters: { site: 'openvibe.blog' } } });
+    assert.strictEqual(r.status, 200, r.text);
+    assert.deepStrictEqual(r.body.results.map((x) => x.url), ['https://openvibe.blog/p/sitefilter'], 'a valid site hit is not behind an unrelated top result');
 });
 
 t('web signed in: Exchange search v2 answers first, merged engines, the passage as the snippet; DeepSeek is not called', async () => {
     aiCalls = []; v2Calls = [];
     v2 = (body) => v2Answer(body, [
         { title: 'Nebula &amp; hours', url: 'https://nebula.example/hours', snippet: 'short', excerpt: 'The nebula museum opens at 10:00 [passage].', engines: ['brave', 'exa'], engine: 'brave', published: new Date().toISOString() },
-        { title: 'Nebula visit', url: 'https://visit.example/nebula', snippet: 'Plan a visit', engines: ['exa'], engine: 'exa' },
-        { title: 'Nebula news', url: 'https://news.example/nebula', snippet: 'News', engines: ['brave'], engine: 'brave' },
+        { title: 'Nebula visit', url: 'https://nebula.example/visit', snippet: 'Plan a visit', engines: ['exa'], engine: 'exa' },
+        { title: 'Nebula news', url: 'https://nebula.example/news', snippet: 'News', engines: ['brave'], engine: 'brave' },
     ]);
     try {
         const r = await call('POST', '/api/v1/query', { ...asAlice, body: { q: 'nebula museum hours', scopes: ['web'], freshness: 'week', filters: { site: 'nebula.example' } } });
         assert.strictEqual(r.status, 200, r.text);
         const step = r.body.route.explain.find((e) => e.step === 'exchange');
-        assert.deepStrictEqual([step.ok, step.count, step.cost_usd], [true, 3, 0.0011]);
+        assert.deepStrictEqual([step.ok, step.count, step.cost_usd], [true, 3, 0.0011], 'count reflects the site-filtered results');
         assert.strictEqual(r.body.route.explain.find((e) => e.step === 'deepseek').skipped, 'earlier steps answered');
         assert.strictEqual(aiCalls.length, 0, 'the research workflow is not asked');
         const sent = v2Calls[v2Calls.length - 1];

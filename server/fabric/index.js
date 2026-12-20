@@ -214,6 +214,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         if (requested.owner) filters.owner = requested.owner;
         if (requested.type) filters.type = requested.type;
         if (requested.lang) filters.language = requested.lang;
+        if (requested.site) filters.site = String(requested.site).toLowerCase();
         return filters;
     }
 
@@ -261,7 +262,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         })();
     }
 
-    function runVertical({ scope, q, viewer, limit }) {
+    function runVertical({ scope, q, viewer, limit, requested = {} }) {
         const matchers = VERTICALS[scope];
         if (!matchers || !matchers.length) {
             return Promise.resolve({
@@ -271,8 +272,9 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         }
         return (async () => {
             const started = now();
+            const site = requested.site ? { site: String(requested.site).toLowerCase() } : {};
             const pages = await Promise.all(matchers.map((m) => searcher.run({
-                text: q, filters: { facets: [], ...m }, viewer, limit,
+                text: q, filters: { facets: [], ...m, ...site }, viewer, limit,
             })));
             const results = [];
             const seen = new Set();
@@ -299,14 +301,21 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         const explain = [];
         const merged = [];
         const seen = new Set();
+        const siteNeedle = site ? String(site).toLowerCase() : null;
         const threshold = Math.min(limit, 3);
         // standard stops climbing once earlier steps found enough; deep runs every step.
         const enough = () => depth !== 'deep' && merged.length >= threshold;
+        const matchesSite = (r) => {
+            if (!siteNeedle) return true;
+            const host = r && r.site ? String(r.site).toLowerCase() : hostOf(r && r.url);
+            return hostMatches(host, siteNeedle);
+        };
 
         function add(results) {
             const added = [];
             for (const r of results) {
                 if (!r || !r.url) continue;
+                if (!matchesSite(r)) continue;
                 const key = urlKey(r.url);
                 if (!key || seen.has(key)) continue;
                 seen.add(key);
@@ -326,14 +335,14 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             const owners = (Array.isArray(fabric.openIndexOwners) ? fabric.openIndexOwners : ['sources'])
                 .filter((o) => typeof o === 'string' && o);
             const pages = await Promise.all(owners.map((owner) => searcher.run({
-                text: q, filters: { facets: [], owner }, viewer, limit,
+                text: q, filters: { facets: [], owner, ...(siteNeedle ? { site: siteNeedle } : {}) }, viewer, limit,
             })));
             const stepResults = [];
             const at = now();
             for (const page of pages) {
                 for (const doc of page.results || []) {
                     const r = openIndexResult(doc, at);
-                    if (r) stepResults.push(r);
+                    if (r && matchesSite(r)) stepResults.push(r);
                     if (stepResults.length >= limit) break;
                 }
                 if (stepResults.length >= limit) break;
@@ -370,14 +379,14 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             const r = v2 ? await web.search(q, { depth, limit, site, freshness }) : await web.research(q, { providers, limit });
             await recordProvider(step, r);
             if (!r.ok) return row(step, { ok: false, count: 0, ms: r.ms, ...(r.cost_usd ? { cost_usd: r.cost_usd } : {}) });
-            const results = r.results.slice(0, limit);
+            const results = r.results.filter((x) => matchesSite(x)).slice(0, limit);
             try {
                 await cache.put(key, { scope: 'web', step, results, cost_usd: r.cost_usd }, cacheTtl(freshness));
             } catch (err) {
                 log.warn(`[fabric] cache write: ${err.message}`);
             }
-            add(results);
-            return row(step, { ok: true, count: results.length, ms: r.ms, cost_usd: r.cost_usd });
+            const added = add(results);
+            return row(step, { ok: true, count: added.length, ms: r.ms, cost_usd: r.cost_usd });
         }
 
         // Exchange search v2 first (several engines merged); DeepSeek's search only when it did not answer.
@@ -418,7 +427,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             if (scope === 'network') return runNetwork({ q, viewer, limit, cursor, requested });
             if (scope === 'mine') return runMine({ q, viewer, limit, cursor, requested });
             if (scope === 'web') return runWeb({ q, viewer, limit, freshness, site, depth });
-            return runVertical({ scope, q, viewer, limit });
+            return runVertical({ scope, q, viewer, limit, requested });
         }));
 
         let results = [];
@@ -435,7 +444,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         // (the web ladder already scopes by host, and the network scope's per-site facade relies on this too).
         const at = now();
         if (freshness !== 'any') results = results.filter((r) => isFresh(r.published_at, freshness, at));
-        if (site) results = results.filter((r) => hostMatches(r.site, site));
+        if (site) results = results.filter((r) => hostMatches(r.site || hostOf(r.url), site));
         results = results.slice(0, MAX_RESULTS);
 
         const groups = {};
