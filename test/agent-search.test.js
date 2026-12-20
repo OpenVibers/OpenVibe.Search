@@ -34,15 +34,16 @@ t('boot and index public, other-host and private documents', async () => {
     await svc.store.apply(doc({ id: 'solstice-blog', owner: 'blog', type: 'post', title: 'Solstice notes', body: 'solstice notes from the blog', canonical_url: 'https://openvibe.blog/p/solstice-notes' }));
     await svc.store.apply(doc({ id: 'solstice-private', visibility: 'private', acl: { subjects: [alice] }, title: 'Solstice private notes', body: 'solstice secret body', canonical_url: 'https://openvibe.wiki/p/solstice-private' }));
     await svc.store.apply(doc({ id: 'external-web', owner: 'sources', type: 'item', title: 'External page', body: 'externalunique passage', canonical_url: 'https://example.com/page' }));
+    await svc.store.apply(doc({ id: 'root-query', owner: 'sources', type: 'item', title: 'Root query page', body: 'rootquery passage', canonical_url: 'https://example.com?campaign=1' }));
     await svc.store.apply(doc({ id: 'sitefilter-wiki', title: 'Sitefilter wiki top', body: 'sitefilter query words', canonical_url: 'https://openvibe.wiki/p/sitefilter' }));
     await svc.store.apply(doc({ id: 'sitefilter-blog', title: 'Blog result', body: 'sitefilter query words', canonical_url: 'https://openvibe.blog/p/sitefilter' }));
 });
 
-t('anonymous GET returns Markdown passages with known twins and no fabricated scores, public only, cached with ETag', async () => {
+t('anonymous GET returns Markdown passages with known twins and no fabricated scores, public only, never publicly cached', async () => {
     const r = await fetch(`${svc.base}/.well-known/search?q=solstice`);
     assert.equal(r.status, 200);
     assert.equal(r.headers.get('content-type'), 'text/markdown; charset=utf-8');
-    assert.equal(r.headers.get('cache-control'), 'public, max-age=60');
+    assert.equal(r.headers.get('cache-control'), 'no-store');
     assert.match(r.headers.get('vary'), /Accept/);
     assert.match(r.headers.get('vary'), /Authorization/);
     assert.match(r.headers.get('vary'), /Cookie/);
@@ -71,6 +72,9 @@ t('external canonical URLs stay canonical and site filters apply before per-scop
     const filteredText = await filtered.text();
     assert.match(filteredText, /openvibe\.blog\/p\/sitefilter\.md/);
     assert.ok(!filteredText.includes('openvibe.wiki/p/sitefilter'), 'a valid site hit is not lost behind an unrelated top result');
+    const rootQuery = await fetch(`${svc.base}/.well-known/search?q=rootquery&site=example.com&scopes=network`);
+    assert.equal(rootQuery.status, 200);
+    assert.match(await rootQuery.text(), /https:\/\/example\.com\?campaign=1/, 'site filter matches a root URL carrying a query');
 });
 
 t('site= narrows the network fabric results to that host', async () => {
@@ -85,7 +89,11 @@ t('signed-in callers keep fabric rules and are never publicly cached', async () 
     const mine = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=mine`, { headers: { authorization: `Bearer ${asAlice.token}` } });
     assert.equal(mine.status, 200);
     assert.equal(mine.headers.get('cache-control'), 'no-store');
-    assert.match(await mine.text(), /solstice-private\.md/);
+    const mineText = await mine.text();
+    assert.match(mineText, /## https:\/\/openvibe\.wiki\/p\/solstice-private\n/);
+    assert.ok(!mineText.includes('solstice-private.md'), 'private Wiki hits keep canonical URLs, not nonexistent twins');
+    const limitedMine = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=mine&limit=1`, { headers: { authorization: `Bearer ${asAlice.token}` } });
+    assert.match(await limitedMine.text(), /solstice-private/, 'private mine hit is not hidden behind a public row under limit 1');
     const other = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=mine`, { headers: { authorization: `Bearer ${asBob.token}` } });
     assert.equal(other.status, 200);
     assert.ok(!(await other.text()).includes('solstice-private'), 'a restricted document is never returned to another caller');
@@ -107,6 +115,11 @@ t('QUERY plain text/JSON, empty/huge, bad scope, malformed JSON, bytes cap and s
     assert.equal(split.status, 200);
     assert.match(split.text, /"caf\u00e9 \u65e5\u672c"/, 'split UTF-8 decodes as one query');
     assert.equal((await queryHttp(svc.base, '/.well-known/search', '{"q":', { headers: { 'content-type': 'application/json' } })).status, 400, 'malformed JSON is refused, not searched as text');
+    const bracketText = await queryHttp(svc.base, '/.well-known/search', '{solstice}');
+    assert.equal(bracketText.status, 200, 'declared text/plain starting with a bracket stays plain text');
+    assert.match(bracketText.text, /"\{solstice\}"/);
+    assert.equal((await queryHttp(svc.base, '/.well-known/search', JSON.stringify({ q: 42 }), { headers: { 'content-type': 'application/json' } })).status, 400, 'a non-string JSON q is rejected');
+    assert.equal((await queryHttp(svc.base, '/.well-known/search', JSON.stringify({ q: ['solstice'] }), { headers: { 'content-type': 'application/json' } })).status, 400);
     assert.equal((await queryHttp(svc.base, '/.well-known/search', 'x'.repeat(65537))).status, 413, 'a QUERY body over 64 KiB is refused');
     const empty = await fetch(`${svc.base}/.well-known/search?q=`);
     assert.equal(empty.status, 200);
@@ -128,7 +141,7 @@ t('cookie/signed/QUERY empty answers stay private; HEAD mirrors GET cache metada
     assert.equal(cookie.status, 200);
     assert.equal(cookie.headers.get('cache-control'), 'no-store', 'cookie-authenticated GET is never public');
     assert.match(cookie.headers.get('vary'), /Cookie/);
-    assert.match(await cookie.text(), /solstice-private\.md/);
+    assert.match(await cookie.text(), /solstice-private/);
     const signedEmpty = await fetch(`${svc.base}/.well-known/search?q=`, { headers: { authorization: `Bearer ${asAlice.token}` } });
     assert.equal(signedEmpty.status, 200);
     assert.equal(signedEmpty.headers.get('cache-control'), 'no-store', 'signed empty guidance is not public');
@@ -145,6 +158,58 @@ t('cookie/signed/QUERY empty answers stay private; HEAD mirrors GET cache metada
     const signedHead = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=web`, { method: 'HEAD', headers: { authorization: `Bearer ${asAlice.token}` } });
     assert.equal(signedHead.status, 200);
     assert.equal(signedHead.headers.get('cache-control'), 'no-store');
+});
+
+t('scope explanations distinguish partial mixed scopes, empty, unindexed and signed-out mine', async () => {
+    const mineOut = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=mine`);
+    assert.equal(mineOut.status, 200);
+    const mineText = await mineOut.text();
+    assert.match(mineText, /mine needs a signed-in person/);
+    assert.ok(!mineText.includes('No public passages matched this query.'), 'signed-out mine is not reported as an indexed empty search');
+    const mixed = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=network,images`);
+    assert.equal(mixed.status, 200);
+    const mixedText = await mixed.text();
+    assert.match(mixedText, /Solstice migration guide/);
+    assert.match(mixedText, /Scope notes: images is not indexed yet\./);
+    const both = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=network,images,mine`);
+    const bothText = await both.text();
+    assert.match(bothText, /images is not indexed yet/);
+    assert.match(bothText, /mine needs a signed-in person/);
+    const empty = await fetch(`${svc.base}/.well-known/search?q=nomatchzzz&scopes=network`);
+    assert.match(await empty.text(), /No public passages matched this query\./);
+});
+
+t('HEAD never starts an embedding client on cold or warm paths (anonymous, bearer or cookie)', async () => {
+    const vectors = {
+        model: 'bge-small-en-v1.5', dim: 384,
+        async available() { return true; }, async hasEmbeddings() { return true; },
+        async existing() { return new Map(); }, async put() {}, async nearest() { return []; },
+    };
+    const embedCalls = [];
+    const embeddingClient = {
+        model: 'bge-small-en-v1.5',
+        available: () => ({ configured: true, reason: null }),
+        async embed(texts) { embedCalls.push(texts); return { ok: true, vectors: texts.map(() => Array.from({ length: 384 }, () => 0.01)), dimensions: 384, model: 'bge-small-en-v1.5', ms: 1 }; },
+    };
+    const hy = await boot({ vectorStore: vectors, embeddingClient });
+    try {
+        await hy.store.apply(doc({ id: 'hybrid-head', title: 'Hybrid head test', body: 'hybridhead words', canonical_url: 'https://openvibe.wiki/p/hybrid-head' }));
+        const cold = await fetch(`${hy.base}/.well-known/search?q=hybridhead&scopes=network`, { method: 'HEAD' });
+        assert.equal(cold.status, 200);
+        assert.equal(embedCalls.length, 0, 'cold anonymous HEAD starts no embedding');
+        const bearer = await fetch(`${hy.base}/.well-known/search?q=hybridhead&scopes=network`, { method: 'HEAD', headers: { authorization: `Bearer ${asAlice.token}` } });
+        assert.equal(bearer.status, 200);
+        assert.equal(embedCalls.length, 0, 'cold bearer HEAD starts no embedding');
+        const cookie = await fetch(`${hy.base}/.well-known/search?q=hybridhead&scopes=network`, { method: 'HEAD', headers: { cookie: `ov_token=${asAlice.token}` } });
+        assert.equal(cookie.status, 200);
+        assert.equal(embedCalls.length, 0, 'cold cookie HEAD starts no embedding');
+        const get = await fetch(`${hy.base}/.well-known/search?q=hybridhead&scopes=network`);
+        assert.equal(get.status, 200);
+        const warmBefore = embedCalls.length;
+        const warm = await fetch(`${hy.base}/.well-known/search?q=hybridhead&scopes=network`, { method: 'HEAD' });
+        assert.equal(warm.status, 200);
+        assert.equal(embedCalls.length, warmBefore, 'warm HEAD starts no additional embedding');
+    } finally { await hy.stop(); }
 });
 
 t('cleanup', async () => { await svc.stop(); });

@@ -218,10 +218,10 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         return filters;
     }
 
-    function runNetwork({ q, viewer, limit, cursor, requested }) {
+    function runNetwork({ q, viewer, limit, cursor, requested, noEmbed = false }) {
         return (async () => {
             const started = now();
-            const page = await searcher.run({ text: q, filters: networkFilters(requested), viewer, limit, cursor });
+            const page = await searcher.run({ text: q, filters: networkFilters(requested), viewer, limit, cursor, noEmbed });
             const results = [];
             for (const doc of page.results || []) {
                 const r = documentResult(doc, 'network');
@@ -236,7 +236,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         })();
     }
 
-    function runMine({ q, viewer, limit, cursor, requested }) {
+    function runMine({ q, viewer, limit, cursor, requested, noEmbed = false }) {
         return (async () => {
             if (!viewer.subject) {
                 return {
@@ -245,7 +245,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
                 };
             }
             const started = now();
-            const page = await searcher.run({ text: q, filters: networkFilters(requested), viewer, limit, cursor });
+            const page = await searcher.run({ text: q, filters: { ...networkFilters(requested), mineOnly: true }, viewer, limit, cursor, noEmbed });
             const results = [];
             for (const doc of page.results || []) {
                 // The scope is the caller's own private material; public hits are the network scope's.
@@ -262,7 +262,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         })();
     }
 
-    function runVertical({ scope, q, viewer, limit, requested = {} }) {
+    function runVertical({ scope, q, viewer, limit, requested = {}, noEmbed = false }) {
         const matchers = VERTICALS[scope];
         if (!matchers || !matchers.length) {
             return Promise.resolve({
@@ -274,7 +274,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             const started = now();
             const site = requested.site ? { site: String(requested.site).toLowerCase() } : {};
             const pages = await Promise.all(matchers.map((m) => searcher.run({
-                text: q, filters: { facets: [], ...m, ...site }, viewer, limit,
+                text: q, filters: { facets: [], ...m, ...site }, viewer, limit, noEmbed,
             })));
             const results = [];
             const seen = new Set();
@@ -297,7 +297,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
     }
 
     /** The web ladder and its merged, de-duplicated results (one explain row per step). */
-    async function runWeb({ q, viewer, limit, freshness, site, depth }) {
+    async function runWeb({ q, viewer, limit, freshness, site, depth, noEmbed = false }) {
         const explain = [];
         const merged = [];
         const seen = new Set();
@@ -335,7 +335,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             const owners = (Array.isArray(fabric.openIndexOwners) ? fabric.openIndexOwners : ['sources'])
                 .filter((o) => typeof o === 'string' && o);
             const pages = await Promise.all(owners.map((owner) => searcher.run({
-                text: q, filters: { facets: [], owner, ...(siteNeedle ? { site: siteNeedle } : {}) }, viewer, limit,
+                text: q, filters: { facets: [], owner, ...(siteNeedle ? { site: siteNeedle } : {}) }, viewer, limit, noEmbed,
             })));
             const stepResults = [];
             const at = now();
@@ -376,7 +376,9 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
                 if (stats.calls >= dailyCap()) return skip('daily cap reached');
             }
 
-            const r = v2 ? await web.search(q, { depth, limit, site, freshness }) : await web.research(q, { providers, limit });
+            // A site filter must not lose a valid host hit behind a provider's global top-`limit` cap.
+            const providerLimit = siteNeedle ? 20 : limit;
+            const r = v2 ? await web.search(q, { depth, limit: providerLimit, site, freshness }) : await web.research(q, { providers, limit: providerLimit });
             await recordProvider(step, r);
             if (!r.ok) return row(step, { ok: false, count: 0, ms: r.ms, ...(r.cost_usd ? { cost_usd: r.cost_usd } : {}) });
             const results = r.results.filter((x) => matchesSite(x)).slice(0, limit);
@@ -404,8 +406,9 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
      * Answer one request. Validation, defaults and QueryError are the API's contract; this function
      * never throws for a scope the caller may not use (that is a route.explain row).
      */
-    async function query(body, viewer) {
+    async function query(body, viewer, options = {}) {
         viewer = viewer || { kind: 'anonymous', subject: null };
+        const noEmbed = Boolean(options && options.noEmbed);
         const checked = contracts.validate('search.fabric-request@1', body);
         if (!checked.valid) {
             const first = checked.errors[0];
@@ -424,10 +427,10 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         const askedForAnswer = body.answer === true;
 
         const runs = await Promise.all(scopes.map((scope) => {
-            if (scope === 'network') return runNetwork({ q, viewer, limit, cursor, requested });
-            if (scope === 'mine') return runMine({ q, viewer, limit, cursor, requested });
-            if (scope === 'web') return runWeb({ q, viewer, limit, freshness, site, depth });
-            return runVertical({ scope, q, viewer, limit, requested });
+            if (scope === 'network') return runNetwork({ q, viewer, limit, cursor, requested, noEmbed });
+            if (scope === 'mine') return runMine({ q, viewer, limit, cursor, requested, noEmbed });
+            if (scope === 'web') return runWeb({ q, viewer, limit, freshness, site, depth, noEmbed });
+            return runVertical({ scope, q, viewer, limit, requested, noEmbed });
         }));
 
         let results = [];

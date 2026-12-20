@@ -28,7 +28,10 @@ const httpError = (status, message) => Object.assign(new Error(message), { statu
 
 const queryText = (value) => sliceChars(String(value == null ? '' : value).replace(/\s+/g, ' ').trim(), 200);
 
-function knownTwinUrl(url) {
+function knownTwinUrl(url, result) {
+    // Mine results are the caller's private documents; they have no public Markdown twins (a private Wiki hit must
+    // keep its canonical URL instead of pointing at a nonexistent .md page).
+    if (result && result.scope === 'mine') return false;
     let u;
     try { u = new URL(String(url)); } catch { return false; }
     if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
@@ -39,17 +42,39 @@ function knownTwinUrl(url) {
     return true;
 }
 
+/** Upstream scope explanations that apply to an answer: unindexed scopes and sign-in-required scopes. */
+function scopeNotes(answer) {
+    const explain = answer && answer.route && Array.isArray(answer.route.explain) ? answer.route.explain : [];
+    const rows = explain.filter((e) => e && e.step === 'index');
+    const notes = [];
+    const seen = new Set();
+    for (const e of rows) {
+        const scope = String(e.scope || 'scope');
+        const skipped = String(e.skipped || '');
+        if (e.ok === false && /not indexed/i.test(skipped)) {
+            const key = `u:${scope}:${scope}`;
+            if (!seen.has(key)) { seen.add(key); notes.push({ kind: 'unindexed', scope, text: `${scope} is not indexed yet` }); }
+        } else if (e.ok === false && /signed-in|sign in|signin/i.test(skipped)) {
+            const key = `s:${scope}`;
+            if (!seen.has(key)) { seen.add(key); notes.push({ kind: 'signin', scope, text: `${scope} needs a signed-in person` }); }
+        }
+    }
+    return { rows, notes };
+}
+
 function markdown(q, results, answer = null) {
     const query = queryText(q);
     const lines = [`# Search results for: "${query.replace(/"/g, '\\"')}"`, ''];
     const items = Array.isArray(results) ? results : [];
+    const { rows, notes } = scopeNotes(answer);
     const emptyLines = () => {
-        const explain = answer && answer.route && Array.isArray(answer.route.explain) ? answer.route.explain : [];
-        const rows = explain.filter((e) => e && e.step === 'index');
-        const unindexed = [...new Set(rows.filter((e) => e.ok === false && /not indexed/i.test(String(e.skipped || ''))).map((e) => String(e.scope || 'scope')))];
         const anyIndexed = rows.some((e) => e.ok !== false);
-        if (unindexed.length && !anyIndexed) {
-            return [`No results: ${unindexed.join(', ')} ${unindexed.length === 1 ? 'is' : 'are'} not indexed yet.`, '', 'Try the network or web scopes.', ''];
+        if (notes.length && !anyIndexed) {
+            const text = notes.map((n) => n.kind === 'signin' ? `${n.scope} needs a signed-in person (sign in to search your own private material)` : n.text).join('; ');
+            return [`No results: ${text}.`, '', notes.some((n) => n.kind === 'signin') ? 'Sign in with a Network account to search your own material.' : 'Try the network or web scopes.', ''];
+        }
+        if (notes.length && anyIndexed) {
+            return ['No public passages matched this query.', '', `Scope notes: ${notes.map((n) => n.text).join('; ')}.`, ''];
         }
         return ['No public passages matched this query.', '', 'Try fewer or different words; only public, published pages are searchable.', ''];
     };
@@ -57,10 +82,11 @@ function markdown(q, results, answer = null) {
         lines.push(...emptyLines());
         return lines.join('\n');
     }
+    if (notes.length) lines.push(`Scope notes: ${notes.map((n) => n.text).join('; ')}.`, '');
     for (const r of items.slice(0, 10)) {
         const url = r && r.url ? String(r.url) : '';
         if (!url) continue;
-        const target = knownTwinUrl(url) ? twinUrl(url) : url;
+        const target = knownTwinUrl(url, r) ? twinUrl(url) : url;
         const rawScore = r ? r.score : null;
         const n = rawScore === null || rawScore === undefined || rawScore === '' ? NaN : Number(rawScore);
         const score = Number.isFinite(n) ? ` (score: ${Math.max(0, n).toFixed(2)})` : '';
@@ -76,8 +102,9 @@ function markdown(q, results, answer = null) {
 }
 
 function fieldsOf(obj, url) {
+    if (Object.prototype.hasOwnProperty.call(obj, 'q') && typeof obj.q !== 'string') throw httpError(400, 'QUERY JSON q must be a string');
     return {
-        q: obj.q == null ? '' : String(obj.q), limit: obj.limit, site: obj.site,
+        q: obj.q == null ? '' : obj.q, limit: obj.limit, site: obj.site,
         scopes: Array.isArray(obj.scopes) ? obj.scopes.join(',') : obj.scopes, freshness: obj.freshness,
     };
 }
@@ -129,7 +156,7 @@ async function readRequest(req, url) {
     const raw = input.raw;
     if (!raw.trim()) return queryParams(url);
     const contentType = String(req.headers['content-type'] || '').toLowerCase();
-    if (/application\/json|\+json/.test(contentType) || /^\s*[{[]/.test(raw)) {
+    if (/application\/json|\+json/.test(contentType)) {
         let parsed;
         try { parsed = JSON.parse(raw); } catch { throw httpError(400, 'QUERY JSON body is not valid JSON'); }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw httpError(400, 'QUERY JSON body must be an object');
@@ -147,14 +174,15 @@ function agentSearch({ fabric, auth, limits, log = console }) {
         const authHeader = req.headers && req.headers.authorization ? String(req.headers.authorization) : '';
         const cookie = req.headers && req.headers.cookie ? String(req.headers.cookie) : '';
         const hasCredential = Boolean(authHeader || cookie || (viewer && (viewer.subject || (viewer.kind && viewer.kind !== 'anonymous') || viewer.via)));
-        const send = (status, body, { publicCache = false, retryAfter = null, extraHeaders = null } = {}) => {
+        const send = (status, body, { retryAfter = null, extraHeaders = null } = {}) => {
             res.statusCode = status;
             res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
             res.setHeader('Vary', 'Accept, Authorization, Cookie');
-            res.setHeader('Cache-Control', publicCache ? 'public, max-age=60' : 'no-store');
+            res.setHeader('Cache-Control', 'no-store');
             if (retryAfter) res.setHeader('Retry-After', String(retryAfter));
             if (extraHeaders) for (const [k, v] of Object.entries(extraHeaders)) if (v != null) res.setHeader(k, String(v));
-            if (status === 200 && publicCache) {
+            const isGetHead = req.method === 'GET' || methodHead;
+            if (status === 200 && isGetHead && !hasCredential) {
                 const tag = `W/"search-${crypto.createHash('sha1').update(body).digest('base64url').slice(0, 22)}"`;
                 res.setHeader('ETag', tag);
                 if (String(req.headers['if-none-match'] || '').split(/,\s*/).some((t) => t === tag || t === '*')) {
@@ -174,8 +202,7 @@ function agentSearch({ fabric, auth, limits, log = console }) {
             throw err;
         }
         const q = String(parsed.q == null ? '' : parsed.q).trim();
-        const publicAnswer = !hasCredential && (req.method === 'GET' || methodHead);
-        if (!q) return send(200, '# Search\n\nNo query was given. Ask with `?q=your question` (GET) or send the question in a QUERY request body.\n\nResults are Markdown passages from public pages and the open web, each naming its source URL and score.\n', { publicCache: publicAnswer });
+        if (!q) return send(200, '# Search\n\nNo query was given. Ask with `?q=your question` (GET) or send the question in a QUERY request body.\n\nResults are Markdown passages from public pages and the open web, each naming its source URL and score.\n');
         if (charLength(q) > 200) return send(400, '# Search query too long\n\nQueries are at most 200 characters.\n');
         const rawLimit = parseInt(parsed.limit, 10);
         const limit = Math.min(10, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 10));
@@ -183,16 +210,17 @@ function agentSearch({ fabric, auth, limits, log = console }) {
         const body = { q, scopes, limit };
         if (parsed.site && String(parsed.site).trim()) body.filters = { site: String(parsed.site).trim().toLowerCase() };
         if (parsed.freshness && ['any', 'day', 'week', 'month', 'year'].includes(String(parsed.freshness))) body.freshness = String(parsed.freshness);
-        // HEAD is metadata only: a credentialed HEAD must not dispatch paid web providers; anonymous GET never does.
-        if (methodHead && hasCredential) body.depth = 'quick';
+        // HEAD is metadata only: quick skips paid/free web provider work, and noEmbed keeps a cold hybrid query from
+        // starting a billable embedding (bearer, cookie or anonymous). Cached results remain free.
+        if (methodHead) body.depth = 'quick';
         let answer;
-        try { answer = await fabric.query(body, viewer); }
+        try { answer = await fabric.query(body, viewer, { noEmbed: methodHead }); }
         catch (err) {
             if (err instanceof QueryError) return send(400, `# Search request refused\n\n${String(err.message || 'The query is not valid.').replace(/[<>]/g, '')}\n`);
             log.warn(`[agent-search] fabric failed: ${err && err.message}`);
             return send(503, '# Search is unavailable\n\nAsk again in half a minute.\n', { retryAfter: 30 });
         }
-        return send(200, markdown(q, (answer.results || []).slice(0, limit), answer), { publicCache: publicAnswer });
+        return send(200, markdown(q, (answer.results || []).slice(0, limit), answer));
     }, limits('search.fabric', SEARCH_LIMITS));
     return (req, res, next) => {
         if (!['GET', 'HEAD', 'QUERY'].includes(req.method)) return next();

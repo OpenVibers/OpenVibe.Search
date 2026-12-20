@@ -46,10 +46,12 @@ function filterClause(filters, params) {
         const site = String(filters.site).toLowerCase().replace(/^www\./, '');
         if (site) {
             params.f_site = site;
-            const host = `lower(split_part(split_part(split_part(d.canonical_url, '://', 2), '/', 1), ':', 1))`;
+            // Root URLs with a query (?campaign=...) have no '/' after the host: stop at /, :, ? or #.
+            const host = `lower(substring(d.canonical_url from '^[A-Za-z][A-Za-z0-9+.-]*://([^/:?#]+)'))`;
             parts.push(`(${host} = @f_site OR right(${host}, length(@f_site) + 1) = '.' || @f_site)`);
         }
     }
+    if (filters.mineOnly) parts.push("COALESCE(d.visibility, 'public') <> 'public'");
     // Internal only (saved-search notifications): documents indexed (a new revision) after `since`, epoch ms.
     if (filters.since != null) { parts.push('d.indexed_at > @f_since::bigint'); params.f_since = Number(filters.since); }
     (filters.facets || []).forEach(([key, values], i) => {

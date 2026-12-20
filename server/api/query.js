@@ -324,7 +324,7 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
         return { results, next, explain };
     }
 
-    async function run({ text = '', query = {}, filters = null, viewer, limit, cursor, facetKeys = [], now = clock(), since = null }) {
+    async function run({ text = '', query = {}, filters = null, viewer, limit, cursor, facetKeys = [], now = clock(), since = null, noEmbed = false }) {
         if (text.length > 500) throw new QueryError('search.bad_query', 'q is longer than 500 characters');
         filters = filters || parseFilters(query, config);
         if (since != null) filters = { ...filters, since: Number(since) };
@@ -358,7 +358,7 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
         // index, and a later page must still belong to the same query.
         const weighted = async (m) => (m && m.any && typeof engine.wordWeights === 'function' ? { ...m, weights: await engine.wordWeights(m) } : m);
         if (match) {
-            const state = await semanticState(trimmed);
+            const state = noEmbed ? { ranking: 'keyword', reason: 'keyword_only' } : await semanticState(trimmed);
             let page = await matchedPage({ match: relaxedCursor ? await weighted(match) : match, hash, after, state, filters, viewer, limit, now, relaxed: relaxedCursor });
             // The first page of several words that found little: every document with any of the words instead.
             if (!cursor && relaxedMatch && !relaxedCursor && page.results.length < RELAX_BELOW) {
