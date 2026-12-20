@@ -2,7 +2,7 @@
 // Search for agents (plan-agent-web item 04): the Search host's cross-site GET|QUERY /.well-known/search answers
 // Markdown passages with twin URLs and scores from the fabric (network,web by default), narrows with site=, keeps
 // anonymous callers to public documents while signed-in callers keep their own fabric rules, handles empty/huge
-// queries locally, caches anonymous GET/HEAD with ETag, keeps credentialed/QUERY answers private, and refuses malformed/oversized bodies.
+// queries locally, serves anonymous GET with an ETag and HEAD metadata without a misleading validator, keeps credentialed/QUERY answers private, and refuses malformed/oversized bodies.
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const { ids } = require('openvibe-contracts');
@@ -37,6 +37,15 @@ t('boot and index public, other-host and private documents', async () => {
     await svc.store.apply(doc({ id: 'root-query', owner: 'sources', type: 'item', title: 'Root query page', body: 'rootquery passage', canonical_url: 'https://example.com?campaign=1' }));
     await svc.store.apply(doc({ id: 'sitefilter-wiki', title: 'Sitefilter wiki top', body: 'sitefilter query words', canonical_url: 'https://openvibe.wiki/p/sitefilter' }));
     await svc.store.apply(doc({ id: 'sitefilter-blog', title: 'Blog result', body: 'sitefilter query words', canonical_url: 'https://openvibe.blog/p/sitefilter' }));
+    await svc.store.apply(doc({ id: 'twin-pics-picture', title: 'Pics picture', body: 'twinpath words', canonical_url: 'https://openvibe.pics/i/AbCdEfGh' }));
+    await svc.store.apply(doc({ id: 'twin-pics-terms', title: 'Pics terms', body: 'twinpath words', canonical_url: 'https://openvibe.pics/terms' }));
+    await svc.store.apply(doc({ id: 'twin-video-watch', title: 'Video watch', body: 'twinpath words', canonical_url: 'https://openvibe.video/watch?v=123' }));
+    await svc.store.apply(doc({ id: 'twin-video-clip', title: 'Video clip', body: 'twinpath words', canonical_url: 'https://openvibe.video/c/456' }));
+    await svc.store.apply(doc({ id: 'twin-video-channel', title: 'Video channel', body: 'twinpath words', canonical_url: 'https://openvibe.video/@alice' }));
+    await svc.store.apply(doc({ id: 'twin-download-safety', title: 'Download safety', body: 'twinpath words', canonical_url: 'https://openvibe.download/safety' }));
+    await svc.store.apply(doc({ id: 'twin-download-share', title: 'Download share', body: 'twinpath words', canonical_url: 'https://openvibe.download/s/abc123' }));
+    await svc.store.apply(doc({ id: 'twin-wiki-api', title: 'Wiki API', body: 'twinpath words', canonical_url: 'https://openvibe.wiki/api/private' }));
+    await svc.store.apply(doc({ id: 'twin-wiki-login', title: 'Wiki login', body: 'twinpath words', canonical_url: 'https://openvibe.wiki/login' }));
 });
 
 t('anonymous GET returns Markdown passages with known twins and no fabricated scores, public only, never publicly cached', async () => {
@@ -83,6 +92,29 @@ t('site= narrows the network fabric results to that host', async () => {
     const text = await onlyBlog.text();
     assert.match(text, /openvibe\.blog\/p\/solstice-notes\.md/);
     assert.ok(!text.includes('openvibe.wiki/p/solstice.md'), 'other host excluded');
+});
+
+t('canonical URLs keep restricted documents and unsupported paths canonical', async () => {
+    const signedIn = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=network&limit=10`, { headers: { authorization: `Bearer ${asAlice.token}` } });
+    assert.equal(signedIn.status, 200);
+    const signedText = await signedIn.text();
+    assert.match(signedText, /## https:\/\/openvibe\.wiki\/p\/solstice-private\n/, 'a private network hit keeps its canonical URL');
+    assert.ok(!signedText.includes('solstice-private.md'), 'no twin is invented for a restricted document in the network scope');
+    assert.match(signedText, /https:\/\/openvibe\.wiki\/p\/solstice\.md/, 'a public known twin still renders its .md twin');
+
+    const paths = await fetch(`${svc.base}/.well-known/search?q=twinpath&scopes=network&limit=10`);
+    assert.equal(paths.status, 200);
+    const text = await paths.text();
+    assert.match(text, /## https:\/\/openvibe\.pics\/terms\.md\n/, 'Pics static pages have twins');
+    assert.match(text, /## https:\/\/openvibe\.pics\/i\/AbCdEfGh\n/, 'Pics picture pages have no twins');
+    assert.match(text, /## https:\/\/openvibe\.video\/watch\.md\?v=123\n/, 'Video /watch pages have twins');
+    assert.match(text, /## https:\/\/openvibe\.video\/c\/456\.md\n/, 'Video clip pages have twins');
+    assert.match(text, /## https:\/\/openvibe\.video\/@alice\n/, 'unsupported Video paths stay canonical');
+    assert.match(text, /## https:\/\/openvibe\.download\/safety\.md\n/, 'Download static pages have twins');
+    assert.match(text, /## https:\/\/openvibe\.download\/s\/abc123\n/, 'Download share links stay canonical');
+    assert.match(text, /## https:\/\/openvibe\.wiki\/api\/private\n/, 'machine paths stay canonical');
+    assert.match(text, /## https:\/\/openvibe\.wiki\/login\n/, 'sign-in paths stay canonical');
+    assert.ok(!text.includes('openvibe.pics/i/AbCdEfGh.md') && !text.includes('openvibe.video/@alice.md') && !text.includes('openvibe.download/s/abc123.md') && !text.includes('openvibe.wiki/api/private.md') && !text.includes('openvibe.wiki/login.md'));
 });
 
 t('signed-in callers keep fabric rules and are never publicly cached', async () => {
@@ -136,7 +168,7 @@ t('QUERY plain text/JSON, empty/huge, bad scope, malformed JSON, bytes cap and s
     assert.match(badScope.headers.get('content-type'), /text\/markdown/);
 });
 
-t('cookie/signed/QUERY empty answers stay private; HEAD mirrors GET cache metadata without paid work', async () => {
+t('cookie/signed/QUERY empty answers stay private; HEAD metadata carries no misleading validator and spends no paid work', async () => {
     const cookie = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=mine`, { headers: { cookie: `ov_token=${asAlice.token}` } });
     assert.equal(cookie.status, 200);
     assert.equal(cookie.headers.get('cache-control'), 'no-store', 'cookie-authenticated GET is never public');
@@ -154,10 +186,14 @@ t('cookie/signed/QUERY empty answers stay private; HEAD mirrors GET cache metada
     assert.equal(head.status, 200);
     assert.equal(await head.text(), '');
     assert.equal(head.headers.get('cache-control'), get.headers.get('cache-control'));
-    assert.equal(head.headers.get('etag'), get.headers.get('etag'), 'HEAD returns GET validator metadata');
+    assert.equal(head.headers.get('etag'), null, 'HEAD omits a validator when it did not compute GET\'s representation');
+    assert.ok(get.headers.get('etag'), 'GET still carries its validator');
+    const conditional = await fetch(`${svc.base}/.well-known/search?q=solstice`, { headers: { 'if-none-match': get.headers.get('etag') } });
+    assert.equal(conditional.status, 304, 'GET conditional requests still revalidate');
     const signedHead = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=web`, { method: 'HEAD', headers: { authorization: `Bearer ${asAlice.token}` } });
     assert.equal(signedHead.status, 200);
     assert.equal(signedHead.headers.get('cache-control'), 'no-store');
+    assert.equal(signedHead.headers.get('etag'), null);
 });
 
 t('scope explanations distinguish partial mixed scopes, empty, unindexed and signed-out mine', async () => {
@@ -177,6 +213,35 @@ t('scope explanations distinguish partial mixed scopes, empty, unindexed and sig
     assert.match(bothText, /mine needs a signed-in person/);
     const empty = await fetch(`${svc.base}/.well-known/search?q=nomatchzzz&scopes=network`);
     assert.match(await empty.text(), /No public passages matched this query\./);
+    const bothEmpty = await fetch(`${svc.base}/.well-known/search?q=nomatchzzz&scopes=network,web`);
+    const bothEmptyText = await bothEmpty.text();
+    assert.match(bothEmptyText, /No public passages matched this query\./);
+    assert.ok(!/not indexed yet|needs a signed-in person/.test(bothEmptyText), 'all-scopes-searched-empty is not reported as skipped');
+
+    const mineSignedIn = await fetch(`${svc.base}/.well-known/search?q=nomatchzzz&scopes=mine`, { headers: { authorization: `Bearer ${asAlice.token}` } });
+    const mineSignedText = await mineSignedIn.text();
+    assert.match(mineSignedText, /mine was searched and matched nothing/);
+    assert.ok(!mineSignedText.includes('No public passages matched this query.'), 'signed-in mine empty is not public-only wording');
+    assert.ok(!mineSignedText.includes('only public, published pages are searchable'));
+
+    const mixedSignin = await fetch(`${svc.base}/.well-known/search?q=nomatchzzz&scopes=network,mine`);
+    const mixedSigninText = await mixedSignin.text();
+    assert.match(mixedSigninText, /network matched nothing/);
+    assert.match(mixedSigninText, /mine needs a signed-in person/);
+    assert.ok(!mixedSigninText.includes('No public passages matched this query.'), 'searched-empty network is distinguished from skipped mine');
+
+    const mixedUnindexed = await fetch(`${svc.base}/.well-known/search?q=nomatchzzz&scopes=network,images`, { headers: { authorization: `Bearer ${asAlice.token}` } });
+    const mixedUnindexedText = await mixedUnindexed.text();
+    assert.match(mixedUnindexedText, /network matched nothing/);
+    assert.match(mixedUnindexedText, /images is not indexed yet/);
+
+    const onlyUnindexed = await fetch(`${svc.base}/.well-known/search?q=nomatchzzz&scopes=images`, { headers: { authorization: `Bearer ${asAlice.token}` } });
+    assert.match(await onlyUnindexed.text(), /No results: images is not indexed yet\./);
+
+    const mineEmptyWithResults = await fetch(`${svc.base}/.well-known/search?q=sitefilter&scopes=network,mine`, { headers: { authorization: `Bearer ${asAlice.token}` } });
+    const mineResultsText = await mineEmptyWithResults.text();
+    assert.match(mineResultsText, /Sitefilter/);
+    assert.match(mineResultsText, /Scope notes: mine was searched and matched nothing\./);
 });
 
 t('HEAD never starts an embedding client on cold or warm paths (anonymous, bearer or cookie)', async () => {
@@ -196,6 +261,7 @@ t('HEAD never starts an embedding client on cold or warm paths (anonymous, beare
         await hy.store.apply(doc({ id: 'hybrid-head', title: 'Hybrid head test', body: 'hybridhead words', canonical_url: 'https://openvibe.wiki/p/hybrid-head' }));
         const cold = await fetch(`${hy.base}/.well-known/search?q=hybridhead&scopes=network`, { method: 'HEAD' });
         assert.equal(cold.status, 200);
+        assert.equal(cold.headers.get('etag'), null, 'cold hybrid HEAD sends no validator for the GET representation');
         assert.equal(embedCalls.length, 0, 'cold anonymous HEAD starts no embedding');
         const bearer = await fetch(`${hy.base}/.well-known/search?q=hybridhead&scopes=network`, { method: 'HEAD', headers: { authorization: `Bearer ${asAlice.token}` } });
         assert.equal(bearer.status, 200);
@@ -205,11 +271,44 @@ t('HEAD never starts an embedding client on cold or warm paths (anonymous, beare
         assert.equal(embedCalls.length, 0, 'cold cookie HEAD starts no embedding');
         const get = await fetch(`${hy.base}/.well-known/search?q=hybridhead&scopes=network`);
         assert.equal(get.status, 200);
+        assert.ok(get.headers.get('etag'), 'hybrid GET has a validator');
         const warmBefore = embedCalls.length;
         const warm = await fetch(`${hy.base}/.well-known/search?q=hybridhead&scopes=network`, { method: 'HEAD' });
         assert.equal(warm.status, 200);
+        assert.equal(warm.headers.get('etag'), null, 'warm hybrid HEAD still omits the GET validator when quick differs');
         assert.equal(embedCalls.length, warmBefore, 'warm HEAD starts no additional embedding');
     } finally { await hy.stop(); }
+});
+
+t('HEAD omits its validator on a cold web fallback where GET spends and answers differently', async () => {
+    const response = (status, json) => ({ ok: status >= 200 && status < 300, status, json: async () => json, text: async () => JSON.stringify(json) });
+    let providerCalls = 0;
+    const fetchImpl = async (url) => {
+        const u = String(url);
+        if (u.includes('/oauth/token')) return response(200, { access_token: 'web-head-token', token_type: 'Bearer', expires_in: 300 });
+        if (u.endsWith('/v1/search')) return response(503, { code: 'search.unavailable' });
+        if (u.includes('/api/v1/research')) {
+            providerCalls += 1;
+            return response(200, { run: { status: 'succeeded', output: {
+                sources: [{ url: 'https://deep.example/webhead', title: 'Web head fallback', snippet: 'webhead fallback passage', retrieved_at: '2026-12-20T00:00:00.000Z', provenance: { provider: 'deepseek' } }],
+                providers: { deepseek: { ok: true, count: 1 } }, retrieved_at: '2026-12-20T00:00:00.000Z',
+            } } });
+        }
+        throw new Error(`unexpected fetch ${u}`);
+    };
+    const wh = await boot({ env: { OV_AI_INTERNAL_URL: 'http://ai.test', OV_OAUTH_CLIENT_SECRET: 'test-ai-secret' }, fetchImpl });
+    try {
+        const head = await fetch(`${wh.base}/.well-known/search?q=webhead&scopes=web`, { method: 'HEAD' });
+        assert.equal(head.status, 200);
+        assert.equal(head.headers.get('etag'), null, 'HEAD never sends a validator for a quick answer when GET may call providers');
+        assert.equal(providerCalls, 0, 'HEAD dispatches no web provider work');
+        const get = await fetch(`${wh.base}/.well-known/search?q=webhead&scopes=web`);
+        assert.equal(get.status, 200);
+        const text = await get.text();
+        assert.match(text, /https:\/\/deep\.example\/webhead/);
+        assert.ok(get.headers.get('etag'), 'the paid GET representation carries its validator');
+        assert.equal(providerCalls, 1);
+    } finally { await wh.stop(); }
 });
 
 t('cleanup', async () => { await svc.stop(); });

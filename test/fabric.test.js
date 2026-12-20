@@ -272,6 +272,32 @@ t('freshness day drops an old dated result; filters.site keeps only that host', 
     }
 });
 
+t('legacy web fallback keeps a site match below the provider global top 20', async () => {
+    const twenty = Array.from({ length: 20 }, (_, i) => webSource({ url: `https://other${i}.example/page`, title: `Other ${i}`, snippet: `other ${i}` }));
+    const target = webSource({ url: 'https://target.example/later', title: 'Target later', snippet: 'the target passage' });
+    const seen = [];
+    research = (body) => {
+        seen.push(body);
+        if (Number(body.max_sources) > 20) {
+            return response(422, { code: 'input.invalid', detail: 'max_sources must be <= 20' });
+        }
+        // At the schema cap, the provider returns its global top 20 unless the query names the site.
+        if (/site:target\.example/.test(String(body.query))) {
+            return response(200, runWith([target], { deepseek: { ok: true, count: 1, ms: 10 } }));
+        }
+        return response(200, runWith(twenty, { deepseek: { ok: true, count: 20, ms: 10 } }));
+    };
+    try {
+        const r = await call('POST', '/api/v1/query', { ...asAlice, body: { q: 'legacy site cap', scopes: ['web'], limit: 3, filters: { site: 'target.example' } } });
+        assert.strictEqual(r.status, 200, r.text);
+        assert.deepStrictEqual(r.body.results.map((x) => x.url), ['https://target.example/later'], 'a site match below the provider top 20 is returned');
+        assert.ok(seen.length >= 2 && Number(seen[0].max_sources) > 20 && Number(seen[seen.length - 1].max_sources) <= 20, 'a wider ask falls back to the supported 20 on refusal');
+        assert.ok(seen.every((body) => /site:target\.example/.test(String(body.query))), 'every legacy ask names the site in its query');
+    } finally {
+        research = null;
+    }
+});
+
 t('filters.site narrows the network scope before ranking and limit', async () => {
     await svc.store.apply(doc({ id: 'sitefilter-wiki', title: 'Sitefilter wiki', body: 'sitefilter network words', canonical_url: 'https://openvibe.wiki/p/sitefilter' }));
     await svc.store.apply(doc({ id: 'sitefilter-blog', title: 'Sitefilter blog', body: 'sitefilter network words', canonical_url: 'https://openvibe.blog/p/sitefilter' }));

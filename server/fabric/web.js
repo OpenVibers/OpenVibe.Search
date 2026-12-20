@@ -82,7 +82,7 @@ function createWebProviders({ config, fetchImpl = globalThis.fetch, now = () => 
     }
 
     /** One AI research call: { results, ok, ms, cost_usd, error }. */
-    async function research(q, { providers = [], limit = 20, signal = null } = {}) {
+    async function research(q, { providers = [], limit = 20, site = null, signal = null } = {}) {
         const started = now();
         const ms = () => Math.max(0, Math.round(now() - started));
         const fail = (error) => ({ results: [], ok: false, ms: ms(), cost_usd: 0, error });
@@ -91,23 +91,37 @@ function createWebProviders({ config, fetchImpl = globalThis.fetch, now = () => 
         if (!availability.configured) return fail(availability.reason);
         if (!Array.isArray(providers) || !providers.length) return fail('no providers asked for');
 
+        // The legacy research workflow has no domain filter: put the site in the query so the provider itself prefers
+        // that host, and ask for a wider list when the provider can give one (the schema caps at 20; a 422 falls back).
+        const wantedHost = site ? String(site).toLowerCase().replace(/^www\./, '') : '';
+        const siteHost = wantedHost && /^[a-z0-9.-]+\.[a-z]{2,63}$/.test(wantedHost) ? wantedHost : '';
+        let query = String(q).slice(0, 200);
+        if (siteHost) {
+            const suffix = ` site:${siteHost}`;
+            query = query.slice(0, Math.max(0, 200 - suffix.length)).trimEnd() + suffix;
+        }
+        const maxSources = Math.min(Math.max(1, Number(limit) || 20), siteHost ? 100 : 20);
         const body = {
-            query: String(q).slice(0, 200),
+            query,
             providers,
             images: false,
-            max_sources: Math.min(Math.max(1, Number(limit) || 20), 20),
+            max_sources: maxSources,
             content_chars: 500,
         };
 
         try {
             const token = await tokenClient().getToken({ audience: 'openvibe.ai' });
-            const timeout = AbortSignal.timeout(TIMEOUT_MS);
-            const res = await fetchImpl(`${aiUrl}/api/v1/research?wait=15000`, {
-                method: 'POST',
-                headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-                body: JSON.stringify(body),
-                signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-            });
+            const call = (payload) => {
+                const timeout = AbortSignal.timeout(TIMEOUT_MS);
+                return fetchImpl(`${aiUrl}/api/v1/research?wait=15000`, {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+                    body: JSON.stringify(payload),
+                    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+                });
+            };
+            let res = await call(body);
+            if (!res.ok && res.status === 422 && body.max_sources > 20) res = await call({ ...body, max_sources: 20 });
             if (!res.ok) return fail(`AI answered ${res.status}`);
             let json;
             try { json = await res.json(); } catch { return fail('AI answered no JSON'); }
@@ -123,6 +137,7 @@ function createWebProviders({ config, fetchImpl = globalThis.fetch, now = () => 
                 const url = String(source.url).slice(0, 2048);
                 const site = hostOf(url);
                 if (!site) continue;
+                if (siteHost && !(site === siteHost || site.endsWith(`.${siteHost}`))) continue;
                 const provider = source.provider || (source.provenance && source.provenance.provider) || providers[0] || null;
                 const published = source.published_at || source.publishedAt || source.date || null;
                 mapped.push({

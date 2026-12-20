@@ -9,19 +9,24 @@
  * and its score when known — never a generated answer or a fabricated score. Empty queries answer 200 with guidance;
  * a query over 200 characters answers 400; an unavailable index answers 503. Responses carrying any credential
  * (Authorization, cookie or QUERY) are never publicly cached and vary on Cookie; corrupted JSON and oversized bodies
- * are refused, and HEAD returns GET's cache metadata without dispatching paid web work.
+ * are refused, and HEAD returns metadata without a body or a misleading validator, dispatching no paid web work or embedding.
  */
 const crypto = require('node:crypto');
 const { http } = require('openvibe-contracts');
-const { twinUrl } = require('openvibe-shared/agent-layer');
+const { twinUrl, mayHaveTwin } = require('openvibe-shared/agent-layer');
 const { AuthError } = require('./auth');
 const { QueryError } = require('./api/query');
 const { withViewer } = require('./api/query');
 const { SEARCH_LIMITS } = require('./api/fabric');
+const { RESULT_VISIBILITY } = require('./fabric');
 
 const MAX_BODY_BYTES = 65536;
 const OURS = /(?:^|\.)(?:openvibe\.[a-z]+|openre\.stream|open\.shoes)$/i;
+const SIGN_IN = /^\/(?:login|log-in|signin|sign-in|signup|sign-up|register)(?:\/|$)/i;
 const PICS_TWIN_PATH = /^\/(?:exif|content-policy|ai-training|terms|privacy|dmca|updates)?$/;
+const PICS_HOST = /(?:^|\.)openvibe\.pics$/i;
+const VIDEO_HOST = /(?:^|\.)openvibe\.video$/i;
+const DOWNLOAD_HOST = /(?:^|\.)openvibe\.download$/i;
 const charLength = (value) => Array.from(String(value == null ? '' : value)).length;
 const sliceChars = (value, max) => Array.from(String(value == null ? '' : value)).slice(0, max).join('');
 const httpError = (status, message) => Object.assign(new Error(message), { status });
@@ -30,53 +35,96 @@ const queryText = (value) => sliceChars(String(value == null ? '' : value).repla
 
 function knownTwinUrl(url, result) {
     // Mine results are the caller's private documents; they have no public Markdown twins (a private Wiki hit must
-    // keep its canonical URL instead of pointing at a nonexistent .md page).
+    // keep its canonical URL instead of pointing at a nonexistent .md page). The fabric passes each indexed result's
+    // visibility in-process: restricted documents never get a public twin, even in the network scope.
     if (result && result.scope === 'mine') return false;
+    const visibility = result ? (result[RESULT_VISIBILITY] != null ? result[RESULT_VISIBILITY] : result.visibility) : null;
+    if (visibility && visibility !== 'public') return false;
     let u;
     try { u = new URL(String(url)); } catch { return false; }
     if (u.protocol !== 'https:' && u.protocol !== 'http:') return false;
     const host = u.hostname.toLowerCase();
     if (!OURS.test(host)) return false;
     const path = u.pathname.replace(/\/+$/, '') || '/';
-    if (host === 'openvibe.pics' || host.endsWith('.openvibe.pics')) return PICS_TWIN_PATH.test(path);
+    if (!mayHaveTwin(path) || SIGN_IN.test(path)) return false;
+    // Only paths a site actually gives a Markdown twin: Pics' static/legal pages (a picture's page is unlisted and has
+    // no twin), Video's home, docs and watch pages, and Download's home, safety and updates pages.
+    if (PICS_HOST.test(host)) return PICS_TWIN_PATH.test(path);
+    if (VIDEO_HOST.test(host)) return path === '/' || path === '/docs' || path === '/watch' || /^\/(?:v|c)\/\d+$/.test(path);
+    if (DOWNLOAD_HOST.test(host)) return path === '/' || path === '/safety' || path === '/updates';
     return true;
 }
 
-/** Upstream scope explanations that apply to an answer: unindexed scopes and sign-in-required scopes. */
-function scopeNotes(answer) {
+/** The requested scopes in order: the facade's own list, the fabric groups, or the explain rows. */
+function requestedScopes(answer, explicit) {
+    const out = [];
+    const add = (scope) => {
+        const s = String(scope == null ? '' : scope).trim();
+        if (s && !out.includes(s)) out.push(s);
+    };
+    if (Array.isArray(explicit)) explicit.forEach(add);
+    if (answer && answer.groups && typeof answer.groups === 'object') Object.keys(answer.groups).forEach(add);
     const explain = answer && answer.route && Array.isArray(answer.route.explain) ? answer.route.explain : [];
-    const rows = explain.filter((e) => e && e.step === 'index');
-    const notes = [];
-    const seen = new Set();
-    for (const e of rows) {
-        const scope = String(e.scope || 'scope');
-        const skipped = String(e.skipped || '');
-        if (e.ok === false && /not indexed/i.test(skipped)) {
-            const key = `u:${scope}:${scope}`;
-            if (!seen.has(key)) { seen.add(key); notes.push({ kind: 'unindexed', scope, text: `${scope} is not indexed yet` }); }
-        } else if (e.ok === false && /signed-in|sign in|signin/i.test(skipped)) {
-            const key = `s:${scope}`;
-            if (!seen.has(key)) { seen.add(key); notes.push({ kind: 'signin', scope, text: `${scope} needs a signed-in person` }); }
-        }
-    }
-    return { rows, notes };
+    for (const e of explain) if (e && e.scope) add(e.scope);
+    return out;
 }
 
-function markdown(q, results, answer = null) {
+/** Per-scope state from route.explain (skipped unindexed/sign-in vs searched) and result counts. */
+function scopeStates(answer, explicit, items) {
+    const explain = answer && answer.route && Array.isArray(answer.route.explain) ? answer.route.explain : [];
+    const indexRows = explain.filter((e) => e && e.step === 'index');
+    const scopes = requestedScopes(answer, explicit);
+    const allResults = answer && Array.isArray(answer.results) ? answer.results : items;
+    const counts = new Map();
+    for (const r of allResults) if (r && r.scope) counts.set(r.scope, (counts.get(r.scope) || 0) + 1);
+    const states = scopes.map((scope) => {
+        const rows = indexRows.filter((e) => String(e.scope || '') === scope);
+        const skipped = rows.filter((e) => e.ok === false).map((e) => String(e.skipped || ''));
+        let kind = 'searched';
+        if (skipped.length && skipped.length === rows.length) {
+            if (skipped.every((why) => /not indexed/i.test(why))) kind = 'unindexed';
+            else if (skipped.some((why) => /signed-in|sign in|signin/i.test(why))) kind = 'signin';
+        }
+        const group = answer && answer.groups && typeof answer.groups[scope] === 'number' ? answer.groups[scope] : null;
+        const count = group != null ? group : (counts.get(scope) || 0);
+        const text = kind === 'unindexed' ? `${scope} is not indexed yet`
+            : kind === 'signin' ? `${scope} needs a signed-in person`
+                : scope === 'mine' ? `${scope} was searched and matched nothing` : `${scope} matched nothing`;
+        return { scope, kind, count, text };
+    });
+    return { scopes, states };
+}
+
+function markdown(q, results, answer = null, explicitScopes = null) {
     const query = queryText(q);
     const lines = [`# Search results for: "${query.replace(/"/g, '\\"')}"`, ''];
     const items = Array.isArray(results) ? results : [];
-    const { rows, notes } = scopeNotes(answer);
+    const { scopes, states } = scopeStates(answer, explicitScopes, items);
+    const notes = states.filter((st) => st.kind !== 'searched' || st.count === 0).map((st) => ({
+        kind: st.kind === 'searched' ? 'empty' : st.kind,
+        scope: st.scope,
+        text: st.text,
+    }));
     const emptyLines = () => {
-        const anyIndexed = rows.some((e) => e.ok !== false);
-        if (notes.length && !anyIndexed) {
-            const text = notes.map((n) => n.kind === 'signin' ? `${n.scope} needs a signed-in person (sign in to search your own private material)` : n.text).join('; ');
-            return [`No results: ${text}.`, '', notes.some((n) => n.kind === 'signin') ? 'Sign in with a Network account to search your own material.' : 'Try the network or web scopes.', ''];
+        if (!states.length) {
+            return ['No public passages matched this query.', '', 'Try fewer or different words; only public, published pages are searchable.', ''];
         }
-        if (notes.length && anyIndexed) {
-            return ['No public passages matched this query.', '', `Scope notes: ${notes.map((n) => n.text).join('; ')}.`, ''];
+        const searched = states.filter((st) => st.kind === 'searched');
+        const skipped = states.filter((st) => st.kind !== 'searched');
+        const hasSignin = states.some((st) => st.kind === 'signin');
+        const signinLine = 'Sign in with a Network account to search your own material.';
+        // Every requested scope answered empty from a public index: keep the original public-only wording.
+        if (!skipped.length && !states.some((st) => st.scope === 'mine')) {
+            return ['No public passages matched this query.', '', 'Try fewer or different words; only public, published pages are searchable.', ''];
         }
-        return ['No public passages matched this query.', '', 'Try fewer or different words; only public, published pages are searchable.', ''];
+        if (!searched.length) {
+            const text = states.map((st) => st.kind === 'signin'
+                ? `${st.scope} needs a signed-in person (sign in to search your own private material)` : st.text).join('; ');
+            return [`No results: ${text}.`, '', hasSignin ? signinLine : 'Try the network or web scopes.', ''];
+        }
+        const details = states.map((st) => st.kind === 'signin'
+            ? `${st.scope} needs a signed-in person (sign in to search your own private material)` : st.text).join('; ');
+        return [`No results: ${details}.`, '', hasSignin ? signinLine : 'Try fewer or different words.', ''];
     };
     if (!items.length) {
         lines.push(...emptyLines());
@@ -181,8 +229,9 @@ function agentSearch({ fabric, auth, limits, log = console }) {
             res.setHeader('Cache-Control', 'no-store');
             if (retryAfter) res.setHeader('Retry-After', String(retryAfter));
             if (extraHeaders) for (const [k, v] of Object.entries(extraHeaders)) if (v != null) res.setHeader(k, String(v));
-            const isGetHead = req.method === 'GET' || methodHead;
-            if (status === 200 && isGetHead && !hasCredential) {
+            // HEAD computes a quick, no-embed answer without web providers or embeddings, so its body can differ from
+            // GET's representation; never send a validator computed from a body the client's GET may not receive.
+            if (status === 200 && req.method === 'GET' && !hasCredential) {
                 const tag = `W/"search-${crypto.createHash('sha1').update(body).digest('base64url').slice(0, 22)}"`;
                 res.setHeader('ETag', tag);
                 if (String(req.headers['if-none-match'] || '').split(/,\s*/).some((t) => t === tag || t === '*')) {
@@ -220,7 +269,7 @@ function agentSearch({ fabric, auth, limits, log = console }) {
             log.warn(`[agent-search] fabric failed: ${err && err.message}`);
             return send(503, '# Search is unavailable\n\nAsk again in half a minute.\n', { retryAfter: 30 });
         }
-        return send(200, markdown(q, (answer.results || []).slice(0, limit), answer));
+        return send(200, markdown(q, (answer.results || []).slice(0, limit), answer, scopes));
     }, limits('search.fabric', SEARCH_LIMITS));
     return (req, res, next) => {
         if (!['GET', 'HEAD', 'QUERY'].includes(req.method)) return next();

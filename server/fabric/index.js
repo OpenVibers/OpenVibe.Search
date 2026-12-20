@@ -24,6 +24,16 @@ const MAX_RESULTS = 100;
 const MAX_EXPLAIN = 20;
 const MAX_CITATIONS = 20;
 const FRESHNESS_MS = { day: 86400000, week: 7 * 86400000, month: 30 * 86400000, year: 365 * 86400000 };
+// In-process document visibility for the Search host's Markdown facade. A symbol property is ignored by JSON and
+// the search.fabric-result@1 validator; it never leaves the process.
+const RESULT_VISIBILITY = Symbol.for('openvibe.search.resultVisibility');
+function withVisibility(result, visibility) {
+    if (!result) return result;
+    Object.defineProperty(result, RESULT_VISIBILITY, {
+        value: visibility == null ? null : String(visibility), enumerable: false, configurable: true,
+    });
+    return result;
+}
 
 /**
  * Does the pinned search.fabric-result@1 already allow the semantic-ranking additions? The fields are
@@ -150,20 +160,20 @@ function documentResult(doc, scope) {
         score: null,
     };
     if (FABRIC_RANK_FIELDS.resultRanks && doc.ranks) out.ranks = doc.ranks;
-    return out;
+    return withVisibility(out, doc.visibility || null);
 }
 
 /** An open-index document as a web page: it is in Search's index, but it cites like any web source. */
 function openIndexResult(doc, at) {
     const r = documentResult(doc, 'web');
     if (!r) return null;
-    return {
+    return withVisibility({
         ...r,
         kind: 'page',
         retrieved_at: new Date(at).toISOString(),
         provider: 'open_index',
         owner: null, type: null, id: null,
-    };
+    }, doc.visibility || null);
 }
 
 /** Cache TTLs by freshness: a day's news is stale in an hour, the week's in six, the rest in a day. */
@@ -376,9 +386,13 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
                 if (stats.calls >= dailyCap()) return skip('daily cap reached');
             }
 
-            // A site filter must not lose a valid host hit behind a provider's global top-`limit` cap.
-            const providerLimit = siteNeedle ? 20 : limit;
-            const r = v2 ? await web.search(q, { depth, limit: providerLimit, site, freshness }) : await web.research(q, { providers, limit: providerLimit });
+            // A site filter must not lose a valid host hit behind a provider's global top-`limit` cap. The v2 request
+            // carries include_domains; the legacy research endpoint has no domain filter, so ask it for a wider list
+            // and a site-scoped query (web.research drops back to its supported 20 if the provider refuses the wider ask).
+            const providerLimit = siteNeedle ? Math.max(limit, v2 ? 20 : 60) : limit;
+            const r = v2
+                ? await web.search(q, { depth, limit: providerLimit, site, freshness })
+                : await web.research(q, { providers, limit: providerLimit, site });
             await recordProvider(step, r);
             if (!r.ok) return row(step, { ok: false, count: 0, ms: r.ms, ...(r.cost_usd ? { cost_usd: r.cost_usd } : {}) });
             const results = r.results.filter((x) => matchesSite(x)).slice(0, limit);
@@ -533,4 +547,4 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
     return { query, providers };
 }
 
-module.exports = { createFabric, VERTICALS, urlKey, cacheTtl };
+module.exports = { createFabric, VERTICALS, urlKey, cacheTtl, RESULT_VISIBILITY, withVisibility };
