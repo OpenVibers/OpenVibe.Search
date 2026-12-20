@@ -130,6 +130,9 @@ function createApp({ config, db, store, engine, auth, outbox, purges, purger, sa
         res.json(protectedResource.document(config));
     });
 
+    // Search for agents (plan-agent-web item 04): the Search host's cross-site GET|QUERY /.well-known/search,
+    // answering Markdown passages from the fabric (network,web by default; site= narrows; public only anonymously).
+    app.use(require('./agent-search').agentSearch({ fabric, auth, limits, log }));
     // The agent layer (openvibe-shared/agent-layer): /.well-known/agent.json, and the Markdown twins of the public
     // pages. Mounted after the page router, so a browser gets the page's own head and cache and only a twin request
     // reaches it; before the 404, so an unknown .md is a 404.

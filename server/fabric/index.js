@@ -431,10 +431,11 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             if (run.next_cursor) cursors[scopes[i]] = run.next_cursor;
         }
 
-        // Freshness is a property of the result, whichever scope found it; a site filter only narrows web pages.
+        // Freshness is a property of the result, whichever scope found it; a site filter narrows results to that host
+        // (the web ladder already scopes by host, and the network scope's per-site facade relies on this too).
         const at = now();
         if (freshness !== 'any') results = results.filter((r) => isFresh(r.published_at, freshness, at));
-        if (site) results = results.filter((r) => r.scope !== 'web' || hostMatches(r.site, site));
+        if (site) results = results.filter((r) => hostMatches(r.site, site));
         results = results.slice(0, MAX_RESULTS);
 
         const groups = {};
