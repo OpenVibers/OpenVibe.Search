@@ -19,6 +19,7 @@ const { QueryError } = require('./api/query');
 const { withViewer } = require('./api/query');
 const { SEARCH_LIMITS } = require('./api/fabric');
 const { RESULT_VISIBILITY } = require('./fabric');
+const { validSite } = require('./fabric/web');
 
 const MAX_BODY_BYTES = 65536;
 const PICS_TWIN_PATH = /^\/(?:exif|content-policy|ai-training|terms|privacy|dmca|updates)?$/;
@@ -72,17 +73,21 @@ function scopeStates(answer, explicit, items) {
     const states = scopes.map((scope) => {
         const rows = searchRows.filter(e => e.scope === scope);
         const skipped = rows.filter((e) => e.ok === false).map((e) => String(e.skipped || ''));
-        let kind = rows.some(e => e.ok === false && (!e.skipped || /provider unavailable|not supported for a site filter/i.test(e.skipped))) ? 'unavailable' : 'searched';
+        const group = answer && answer.groups && typeof answer.groups[scope] === 'number' ? answer.groups[scope] : null;
+        const count = group != null ? group : (counts.get(scope) || 0);
+        const incomplete = rows.some(e => e.ok === false && /site-filtered results are incomplete/i.test(e.skipped || ''));
+        const unavailable = rows.some(e => e.ok === false && (!e.skipped || /provider unavailable|not supported for a site filter/i.test(e.skipped)));
+        let kind = (incomplete || unavailable) && (rows.some(e => e.ok === true) || count > 0) ? 'partial'
+            : incomplete || unavailable ? 'unavailable' : 'searched';
         if (skipped.length && skipped.length === rows.length) {
             if (skipped.every((why) => /not indexed/i.test(why))) kind = 'unindexed';
             else if (scope === 'mine' && skipped.every(why => /signed-in|sign in|signin/i.test(why))) kind = 'signin';
         }
-        const group = answer && answer.groups && typeof answer.groups[scope] === 'number' ? answer.groups[scope] : null;
-        const count = group != null ? group : (counts.get(scope) || 0);
         const text = kind === 'unindexed' ? `${scope} is not indexed yet`
-            : kind === 'unavailable' ? `${scope} search is temporarily unavailable`
-                : kind === 'signin' ? `${scope} needs a signed-in person`
-                : scope === 'mine' ? `${scope} was searched and matched nothing` : `${scope} matched nothing`;
+            : kind === 'partial' ? `${scope} search is incomplete`
+                : kind === 'unavailable' ? `${scope} search is temporarily unavailable`
+                    : kind === 'signin' ? `${scope} needs a signed-in person`
+                        : scope === 'mine' ? `${scope} was searched and matched nothing` : `${scope} matched nothing`;
         return { scope, kind, count, text };
     });
     return { scopes, states };
@@ -102,7 +107,7 @@ function markdown(q, results, answer = null, explicitScopes = null) {
         if (!states.length) {
             return ['No public passages matched this query.', '', 'Try fewer or different words; only public, published pages are searchable.', ''];
         }
-        const searched = states.filter((st) => st.kind === 'searched');
+        const searched = states.filter((st) => st.kind === 'searched' || st.kind === 'partial');
         const skipped = states.filter((st) => st.kind !== 'searched');
         const hasSignin = states.some((st) => st.kind === 'signin');
         const signinLine = 'Sign in with a Network account to search your own material.';
@@ -199,14 +204,14 @@ async function readRequest(req, url) {
     const input = await rawBody(req);
     if (input.parsed) return fieldsOf(input.parsed, url);
     const raw = input.raw;
-    if (!raw.trim()) return queryParams(url);
-    const contentType = String(req.headers['content-type'] || '').toLowerCase();
-    if (/application\/json|\+json/.test(contentType)) {
+    const contentType = String(req.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase();
+    if (contentType === 'application/json' || contentType.endsWith('+json')) {
         let parsed;
         try { parsed = JSON.parse(raw); } catch { throw httpError(400, 'QUERY JSON body is not valid JSON'); }
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw httpError(400, 'QUERY JSON body must be an object');
         return fieldsOf(parsed, url);
     }
+    if (!raw.trim()) return queryParams(url);
     return {
         q: raw.trim(), limit: url.searchParams.get('limit'), site: url.searchParams.get('site'),
         scopes: url.searchParams.get('scopes'), freshness: url.searchParams.get('freshness'),
@@ -245,6 +250,9 @@ function agentSearch({ fabric, auth, limits, log = console }) {
             if (err && err.status === 400) return send(400, '# Search request refused\n\nThe query body must be plain text or a JSON object.\n');
             throw err;
         }
+        if (parsed.site != null && !validSite(parsed.site)) {
+            return send(400, '# Search request refused\n\nThe site filter must name a host.\n');
+        }
         const q = String(parsed.q == null ? '' : parsed.q).trim();
         if (!q) return send(200, '# Search\n\nNo query was given. Ask with `?q=your question` (GET) or send the question in a QUERY request body.\n\nResults are Markdown passages from public pages and the open web, each naming its source URL and score.\n');
         if (charLength(q) > 200) return send(400, '# Search query too long\n\nQueries are at most 200 characters.\n');
@@ -267,7 +275,7 @@ function agentSearch({ fabric, auth, limits, log = console }) {
         const items = (answer.results || []).slice(0, limit);
         const { states } = scopeStates(answer, scopes, items);
         const unavailable = items.length === 0 && states.some(s => s.kind === 'unavailable')
-            && states.every(s => s.kind !== 'searched');
+            && states.every(s => s.kind !== 'searched' && s.kind !== 'partial');
         const text = markdown(q, items, answer, scopes);
         return send(unavailable ? 503 : 200, text, { retryAfter: unavailable ? 30 : null });
     }, limits('search.fabric', SEARCH_LIMITS), 'no-store');

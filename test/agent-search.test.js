@@ -224,6 +224,100 @@ t('QUERY plain text/JSON, empty/huge, bad scope, malformed JSON, bytes cap and s
     assert.match(badScope.headers.get('content-type'), /text\/markdown/);
 });
 
+t('declared JSON never searches URL q for an empty or invalid JSON body, and bad sites never widen scope', async () => {
+    const fixtureAuth = () => ({ authorization: 'Bearer ' + userToken({ aud: ['openvibe.search'] }) });
+    const path = '/.well-known/search?q=solstice&scopes=network';
+    for (const contentType of ['application/json; charset=utf-8', 'application/vnd.search+json']) {
+        const headers = { 'content-type': contentType, ...fixtureAuth() };
+        for (const body of [' \r\n\t ', '', '{"q":', 'null', '[]', '{"q":42}']) {
+            const call = await queryHttp(svc.base, path, body, { headers });
+            assert.equal(call.status, 400, `${contentType} ${JSON.stringify(body)}`);
+            assert.doesNotMatch(call.text, /Solstice migration guide/);
+            assert.equal(call.headers['cache-control'], 'no-store');
+        }
+        const json = await queryHttp(svc.base, path, '{"q":"solstice","scopes":["network"],"site":"WWW.OpenVibe.Blog"}', { headers });
+        assert.equal(json.status, 200);
+        assert.match(json.text, /openvibe\.blog\/@fixtures\/solstice/);
+        assert.doesNotMatch(json.text, /openvibe\.wiki\/w\/fixtures\/solstice/);
+    }
+    const bodyless = await queryHttp(svc.base, path, '', { headers: fixtureAuth() });
+    assert.equal(bodyless.status, 200);
+    assert.match(bodyless.text, /Solstice migration guide/);
+    for (const site of ['www.', 'WWW.', 'www..openvibe.blog', '   ']) {
+        const auth = fixtureAuth();
+        const dest = svc.base + path + '&site=' + encodeURIComponent(site);
+        for (const method of ['GET', 'HEAD']) {
+            const got = await fetch(dest, { method, headers: auth });
+            assert.equal(got.status, 400, `${method} ${JSON.stringify(site)}`);
+            assert.equal(got.headers.get('etag'), null);
+            if (method === 'HEAD') assert.equal(await got.text(), '');
+        }
+        const badJSON = await queryHttp(svc.base, path, JSON.stringify({ q: 'solstice', site }), { headers: { ...auth, 'content-type': 'application/json' } });
+        assert.equal(badJSON.status, 400);
+        assert.doesNotMatch(badJSON.text, /Solstice migration guide/);
+        const badPlain = await queryHttp(svc.base, path + '&site=' + encodeURIComponent(site), 'solstice', { headers: auth });
+        assert.equal(badPlain.status, 400);
+    }
+});
+
+t('vertical failures keep healthy Places/Video hits and distinguish partial-empty from unavailable', async () => {
+    const { request } = require('./helpers');
+    const cases = {
+        video: [['live', 'vod'], ['media-hub', 'video']],
+        places: [['rent', 'city'], ['rent', 'listing'], ['reviews', 'entity']],
+    };
+    for (const [scope, matchers] of Object.entries(cases)) {
+        for (const [owner, type] of matchers) {
+            await svc.store.apply(doc({ owner, type, id: scope + '-' + type, canonical_url: `https://${owner}.local.example/${type}`,
+                title: 'Scopefixture ' + type, body: 'scopefixture result words' }));
+        }
+    }
+    const original = svc.engine.search;
+    let broken = new Set();
+    svc.engine.search = (params) => {
+        if (broken.has(`${params.filters.owner}/${params.filters.type}`)) throw new Error('fixture index is unavailable');
+        return original(params);
+    };
+    const route = (q, scopes) => svc.base + '/.well-known/search?' + new URLSearchParams({ q, scopes }).toString();
+    try {
+        for (const [scope, matchers] of Object.entries(cases)) {
+            const token = userToken({ aud: ['openvibe.search'] });
+            const get = (q, scopes) => fetch(route(q, scopes), { headers: { authorization: 'Bearer ' + token } });
+            for (const matcher of matchers) {
+                broken = new Set([matcher.join('/')]);
+                const r = await get('scopefixture', scope);
+                assert.equal(r.status, 200);
+                const view = await r.text();
+                assert.match(view, new RegExp(scope + ' search is incomplete'));
+                for (const [owner, type] of matchers) {
+                    assert.equal(view.includes(`https://${owner}.local.example/${type}`), broken.has(owner + '/' + type) === false);
+                }
+                const json = await request(svc.base, 'POST', '/api/v1/query', { token, body: { q: 'scopefixture', scopes: [scope] } });
+                assert.equal(json.status, 200);
+                assert.equal(json.body.groups[scope], matchers.length - 1);
+                assert.deepEqual(json.body.route.explain.map(e => e.ok), [true, false]);
+                const none = await get('unmatchedfixtures', scope);
+                assert.equal(none.status, 200);
+                assert.match(await none.text(), new RegExp(scope + ' search is incomplete'));
+            }
+            broken = new Set(matchers.map(pair => pair.join('/')));
+            const unavailable = await get('scopefixture', scope);
+            assert.equal(unavailable.status, 503);
+            assert.equal(unavailable.headers.get('retry-after'), '30');
+            assert.match(await unavailable.text(), new RegExp(scope + ' search is temporarily unavailable'));
+            const mixed = await get('solstice', 'network,' + scope);
+            assert.equal(mixed.status, 200);
+            const view = await mixed.text();
+            assert.match(view, /Solstice migration guide/);
+            assert.match(view, new RegExp(scope + ' search is temporarily unavailable'));
+            broken.clear();
+            const healthyEmpty = await get('unmatchedfixtures', scope);
+            assert.equal(healthyEmpty.status, 200);
+            assert.match(await healthyEmpty.text(), /No public passages matched/);
+        }
+    } finally { svc.engine.search = original; }
+});
+
 t('cookie/signed/QUERY empty answers stay private; HEAD metadata carries no misleading validator and spends no paid work', async () => {
     const cookie = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=mine`, { headers: { cookie: `ov_token=${asAlice.token}` } });
     assert.equal(cookie.status, 200);

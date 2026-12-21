@@ -17,7 +17,7 @@
 const contracts = require('openvibe-contracts');
 const { QueryError } = require('../api/query');
 const { cacheKey } = require('./cache');
-const { hostOf, hostMatches, normalizeSite, plainText, PRICE_USD, V2 } = require('./web');
+const { hostOf, hostMatches, normalizeSite, validSite, SCOPED_INCOMPLETE, plainText, PRICE_USD, V2 } = require('./web');
 
 const DEFAULT_SCOPES = ['network'];
 const MAX_RESULTS = 100;
@@ -277,9 +277,10 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         return (async () => {
             const started = now();
             const site = requested.site ? { site: normalizeSite(requested.site) } : {};
-            const pages = await Promise.all(matchers.map((m) => searcher.run({
+            const settled = await Promise.allSettled(matchers.map(async (m) => searcher.run({
                 text: q, filters: { facets: [], ...m, ...site }, viewer, limit, noEmbed,
             })));
+            const pages = settled.filter(entry => entry.status === 'fulfilled').map(entry => entry.value);
             const results = [];
             const seen = new Set();
             for (const page of pages) {
@@ -293,10 +294,12 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
                 }
                 if (results.length >= limit) break;
             }
-            return {
-                results, next_cursor: null,
-                explain: [withRanking({ scope, step: 'index', ok: true, count: results.length, ms: msSince(started, now) }, pages[0])],
-            };
+            const ms = msSince(started, now);
+            const explain = pages.length
+                ? [withRanking({ scope, step: 'index', ok: true, count: results.length, ms }, pages[0])]
+                : [];
+            if (pages.length !== settled.length) explain.push({ scope, step: 'index', ok: false, count: 0, ms });
+            return { results, next_cursor: null, explain };
         })();
     }
 
@@ -368,13 +371,21 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             if (enough()) return skip('earlier steps answered');
 
             // A cached answer costs nothing and is served to anyone the earlier steps did not satisfy.
-            const key = cacheKey([q, 'web', step, freshness, site]);
-            let cached = null;
-            try { cached = await cache.get(key); } catch (err) { log.warn(`[fabric] cache read: ${err.message}`); }
+            // Old scoped legacy entries can be uncapped/unspecified false empties. Keep completeness in the cache
+            // identity without changing the DB format or letting hot/quick reads erase a coverage warning.
+            const scopedLegacy = !v2 && siteNeedle;
+            const key = cacheKey([q, 'web', scopedLegacy ? `${step}:scoped-v2` : step, freshness, site]);
+            const partialKey = scopedLegacy ? cacheKey([q, 'web', `${step}:scoped-v2:partial`, freshness, site]) : null;
+            let cached = null, incomplete = false;
+            try {
+                cached = await cache.get(key);
+                if (!cached && partialKey) { cached = await cache.get(partialKey); incomplete = Boolean(cached); }
+            } catch (err) { log.warn(`[fabric] cache read: ${err.message}`); }
             if (cached) {
                 const results = (Array.isArray(cached.results) ? cached.results : []).map((r) => ({ ...r, scope: 'web' }));
                 const added = add(results);
-                return row(step, { ok: true, count: added.length, ms: msSince(started, now), cached: true, cost_usd: 0 });
+                return row(step, { ok: !incomplete, count: added.length, ms: msSince(started, now), cached: true, cost_usd: 0,
+                    ...(incomplete ? { skipped: SCOPED_INCOMPLETE } : {}) });
             }
 
             if (depth === 'quick') return skip('quick search reads indexes only');
@@ -393,16 +404,18 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             const r = v2
                 ? await web.search(q, { depth, limit: providerLimit, site, freshness })
                 : await web.research(q, { providers, limit: providerLimit, site });
+            if (r.skipped) return skip(r.skipped);
             await recordProvider(step, r);
-            if (!r.ok) return row(step, { ok: false, count: 0, ms: r.ms, ...(r.cost_usd ? { cost_usd: r.cost_usd } : {}) });
+            const coverage = r.incomplete ? { skipped: SCOPED_INCOMPLETE } : {};
+            if (!r.ok) return row(step, { ok: false, count: 0, ms: r.ms, ...(r.cost_usd ? { cost_usd: r.cost_usd } : {}), ...coverage });
             const results = r.results.filter((x) => matchesSite(x)).slice(0, limit);
             try {
-                await cache.put(key, { scope: 'web', step, results, cost_usd: r.cost_usd }, cacheTtl(freshness));
+                await cache.put(r.incomplete && partialKey ? partialKey : key, { scope: 'web', step, results, cost_usd: r.cost_usd }, cacheTtl(freshness));
             } catch (err) {
                 log.warn(`[fabric] cache write: ${err.message}`);
             }
             const added = add(results);
-            return row(step, { ok: true, count: added.length, ms: r.ms, cost_usd: r.cost_usd });
+            return row(step, { ok: !r.incomplete, count: added.length, ms: r.ms, cost_usd: r.cost_usd, ...coverage });
         }
 
         // Exchange search v2 first (several engines merged); DeepSeek's search only when it did not answer.
@@ -436,6 +449,9 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         const depth = body.depth || 'standard';
         const limit = body.limit || 20;
         const cursor = body.cursor;
+        if (body.filters?.site != null && !validSite(body.filters.site)) {
+            throw new QueryError('search.bad_query', 'filters.site must name a host');
+        }
         const site = normalizeSite(body.filters?.site) || null;
         const requested = { ...body.filters, ...(site ? { site } : {}) };
         const askedForAnswer = body.answer === true;

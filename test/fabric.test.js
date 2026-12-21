@@ -264,7 +264,7 @@ t('freshness day drops an old dated result; filters.site keeps only that host', 
         assert.strictEqual(fresh.status, 200, fresh.text);
         assert.deepStrictEqual(fresh.body.results.map((x) => x.url), ['https://example.com/new']);
 
-        const site = await call('POST', '/api/v1/query', { body: { q: 'site check', scopes: ['web'], limit: 1, filters: { site: 'example.com' } } });
+        const site = await call('POST', '/api/v1/query', { ...asAlice, body: { q: 'site check', scopes: ['web'], limit: 1, filters: { site: 'example.com' } } });
         assert.strictEqual(site.status, 200, site.text);
         assert.deepStrictEqual(site.body.results.map((x) => x.url), ['https://example.com/kept'], 'site filter runs before the limit and fallback decisions');
     } finally {
@@ -273,7 +273,7 @@ t('freshness day drops an old dated result; filters.site keeps only that host', 
 });
 
 t('legacy web fallback sends the canonical site hint and the actual cap once per provider', async () => {
-    const twenty = Array.from({ length: 20 }, (_, i) => webSource({ url: `https://other${i}.example/page`, title: `Other ${i}`, snippet: `other ${i}` }));
+    const eight = Array.from({ length: 8 }, (_, i) => webSource({ url: `https://other${i}.example/page`, title: `Other ${i}`, snippet: `other ${i}` }));
     const target = webSource({ url: 'https://target.example/later', title: 'Target later', snippet: 'the target passage' });
     const seen = [];
     research = (body) => {
@@ -281,22 +281,113 @@ t('legacy web fallback sends the canonical site hint and the actual cap once per
         if (Number(body.max_sources) > 20) {
             return response(422, { code: 'input.invalid', detail: 'max_sources must be <= 20' });
         }
-        // At the schema cap, the provider returns its global top 20 unless the query names the site.
-        if (/site:target\.example/.test(String(body.query))) {
+        // The AI workflow schema allows 20, but the actual DeepSeek dispatch clips at 128 and only asks for eight.
+        if (/site:target\.example/.test(String(body.query).slice(0, 128))) {
             return response(200, runWith([target], { deepseek: { ok: true, count: 1, ms: 10 } }));
         }
-        return response(200, runWith(twenty, { deepseek: { ok: true, count: 20, ms: 10 } }));
+        return response(200, runWith(eight, { deepseek: { ok: true, count: 8, ms: 10 } }));
     };
     try {
-        const r = await call('POST', '/api/v1/query', { ...asAlice, body: { q: 'legacy site cap', scopes: ['web'], limit: 3, filters: { site: 'target.example' } } });
+        const r = await call('POST', '/api/v1/query', { ...asAlice, body: { q: 'legacy site cap ' + 'see the detailed fixture '.repeat(7), scopes: ['web'], limit: 3, filters: { site: 'target.example' } } });
         assert.strictEqual(r.status, 200, r.text);
-        assert.deepStrictEqual(r.body.results.map((x) => x.url), ['https://target.example/later'], 'a site match below the provider top 20 is returned');
+        assert.deepStrictEqual(r.body.results.map((x) => x.url), ['https://target.example/later'], 'the site operator reaches the actual 128-unit adapter, not only the 200-unit workflow');
         assert.ok(seen.length >= 1 && seen.every(body => body.max_sources === 20), 'never asks a legacy provider to exceed the contract');
         assert.equal(new Set(seen.map(body => body.providers.join(','))).size, seen.length, 'no retry for an invalid wider limit');
         assert.ok(seen.every((body) => /site:target\.example/.test(String(body.query))), 'every legacy ask names the site in its query');
     } finally {
         research = null;
     }
+});
+
+t('scoped legacy provider windows stay honest when capped, filtered, cached, or too narrow to dispatch', async () => {
+    const asks = [];
+    const foreign = (i) => webSource({ url: `https://aside-${i}.example/result` });
+    const result = (host) => webSource({ url: `https://${host}/fixture`, title: 'Scoped legacy fixture' });
+    research = (body) => {
+        asks.push(body);
+        if (body.providers.includes('wikipedia')) {
+            assert.equal(body.lang, 'fr', 'ask the intrinsically scoped locale, not a literal site: token as a Wikipedia word');
+            assert.doesNotMatch(body.query, /site:/);
+            return response(200, runWith([wikiSource({ url: 'https://fr.wikipedia.org/wiki/Test' })], { wikipedia: { ok: true, count: 5 } }));
+        }
+        if (body.query.endsWith('strict zero')) return response(200, runWith([], { deepseek: { ok: true, count: 0 } }));
+        if (body.query.endsWith('raw window')) return response(200, runWith(Array.from({ length: 8 }, (_, i) => foreign(i)), { deepseek: { ok: true, count: 8 } }));
+        if (body.query.endsWith('broad hits')) return response(200, runWith([foreign(0), result('target.example')], { deepseek: { ok: true, count: 2 } }));
+        return response(200, runWith([result('target.example')], { deepseek: { ok: true, count: 8 } }));
+    };
+    const body = (q, site) => ({ q, scopes: ['web'], limit: 3, filters: { site } });
+    const scopedUser = { token: userToken({ aud: ['openvibe.search'] }) };
+    const auth = { authorization: 'Bearer ' + scopedUser.token };
+    const legacyRow = r => r.body.route.explain.find(e => e.step === 'deepseek');
+    const incomplete = r => assert.match(r.skipped, /site-filtered results are incomplete/);
+    try {
+        for (const [q, expected] of [['raw window', 0], ['broad hits', 1], ['receipt window', 1]]) {
+            const r = await call('POST', '/api/v1/query', { ...scopedUser, body: body(q, 'target.example') });
+            assert.equal(r.status, 200, r.text);
+            assert.equal(r.body.groups.web, expected);
+            assert.equal(legacyRow(r).ok, false);
+            incomplete(legacyRow(r));
+            assert.ok(r.body.results.every(x => new URL(x.url).hostname === 'target.example'));
+            assert.ok(contracts.validate('search.fabric-result@1', r.body).valid);
+            const askCount = asks.length;
+            const path = '/.well-known/search?' + new URLSearchParams({ q, site: 'www.target.example', scopes: 'web' });
+            const get = await fetch(svc.base + path, { headers: auth });
+            assert.equal(get.status, 200);
+            const md = await get.text();
+            assert.match(md, /web search is incomplete/);
+            assert.doesNotMatch(md, /No public passages matched|temporarily unavailable/);
+            assert.equal(asks.length, askCount, 'site aliases share the partial cache without another provider call');
+            const cache = await call('POST', '/api/v1/query', { ...scopedUser, body: body(q, 'www.target.example') });
+            assert.equal(legacyRow(cache).cached, true);
+            incomplete(legacyRow(cache));
+            assert.equal(legacyRow(cache).cost_usd, 0);
+            const head = await fetch(svc.base + path, { headers: auth, method: 'HEAD' });
+            assert.equal(head.status, 200);
+            assert.equal(head.headers.get('etag'), null);
+            assert.equal(await head.text(), '');
+            assert.equal(asks.length, askCount, 'warm HEAD also preserves zero dispatch');
+        }
+        const zero = await call('POST', '/api/v1/query', { ...scopedUser, body: body('strict zero', 'target.example') });
+        assert.equal(legacyRow(zero).ok, true);
+        assert.equal(legacyRow(zero).skipped, undefined);
+
+        const wiki = await call('POST', '/api/v1/query', { body: body('recherche', 'fr.wikipedia.org') });
+        assert.equal(wiki.body.groups.web, 1);
+        incomplete(wiki.body.route.explain.find(e => e.step === 'wikipedia'));
+
+        const unicode = 'fixture 🐙 ' + '🐙'.repeat(75);
+        const u = await call('POST', '/api/v1/query', { ...scopedUser, body: body(unicode, 'www.target.example') });
+        assert.equal(u.status, 200);
+        const request = asks.at(-1);
+        assert.ok(request.query.length <= 128);
+        assert.match(request.query, /^site:target\.example /);
+        assert.ok(!/[\uD800-\uDBFF]$/.test(request.query));
+        incomplete(legacyRow(u));
+
+        const overBudget = 'a'.repeat(63) + '.' + 'b'.repeat(63) + '.example';
+        const before = asks.length;
+        const wide = await call('POST', '/api/v1/query', { ...scopedUser, body: body('scope too wide', overBudget) });
+        assert.equal(wide.status, 200, wide.text);
+        incomplete(legacyRow(wide));
+        assert.equal(asks.length, before, 'do not dispatch a truncated or unscoped legacy request');
+        assert.equal(wide.body.route.cost_usd, 0);
+    } finally { research = null; }
+});
+
+t('invalid normalized sites are rejected on both fabric callers before ranking or dispatch', async () => {
+    const scopedUser = { token: userToken({ aud: ['openvibe.search'] }) };
+    const aiBefore = aiCalls.length, v2Before = v2Calls.length;
+    for (const site of ['www.', 'www..target.example', '-invalid.example', 'a'.repeat(64) + '.example']) {
+        const post = await call('POST', '/api/v1/query', { ...scopedUser, body: { q: 'solstice', scopes: ['network', 'web'], filters: { site } } });
+        const get = await call('GET', '/api/v1/query?' + new URLSearchParams({ q: 'solstice', site }).toString(), scopedUser);
+        for (const r of [post, get]) {
+            assert.equal(r.status, 400, site);
+            assert.equal(r.body.code, 'search.bad_query');
+            assert.ok(!r.body.results);
+        }
+    }
+    assert.equal(aiCalls.length, aiBefore);
+    assert.equal(v2Calls.length, v2Before);
 });
 
 t('bare and www apply before ranking in the default scope and across continuations', async () => {
