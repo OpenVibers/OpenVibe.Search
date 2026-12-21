@@ -397,8 +397,12 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
  * Wraps a handler: resolves the viewer (AuthError → problem), no-store, QueryError → 400. With `limit`
  * (a per-actor limit, server/actor-limits.js) the viewer is counted as req.viewer before the handler runs.
  */
-function withViewer(auth, handler, limit = null) {
+function withViewer(auth, handler, limit = null, cacheControl = cache.htmlHeaders({ private: true })) {
     return async (req, res, next) => {
+        // Never cached: a visibility change or deletion must leave results immediately, and a
+        // personalised answer must never reach a shared cache.
+        res.setHeader('Cache-Control', cacheControl);
+        res.vary('Authorization, Cookie, X-OV-Subject, X-OV-Groups, X-OV-Entitlements');
         const ctx = req.ov;
         let viewer;
         try {
@@ -407,10 +411,6 @@ function withViewer(auth, handler, limit = null) {
             if (err instanceof AuthError) return http.sendProblem(res, err.status, err.code, { detail: err.message, ctx });
             return next(err);
         }
-        // Never cached: a visibility change or deletion must leave results immediately, and a
-        // personalised answer must never reach a shared cache.
-        res.setHeader('Cache-Control', cache.htmlHeaders({ private: true }));
-        res.setHeader('Vary', 'Authorization, Cookie, X-OV-Subject, X-OV-Groups, X-OV-Entitlements');
         const run = async () => {
             try {
                 return await handler(req, res, viewer);

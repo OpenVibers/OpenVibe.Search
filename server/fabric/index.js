@@ -17,7 +17,7 @@
 const contracts = require('openvibe-contracts');
 const { QueryError } = require('../api/query');
 const { cacheKey } = require('./cache');
-const { hostOf, plainText, PRICE_USD, V2 } = require('./web');
+const { hostOf, hostMatches, normalizeSite, plainText, PRICE_USD, V2 } = require('./web');
 
 const DEFAULT_SCOPES = ['network'];
 const MAX_RESULTS = 100;
@@ -98,12 +98,6 @@ function urlKey(url) {
         const s = String(url).split('#')[0];
         return s.endsWith('/') ? s.slice(0, -1) : s;
     }
-}
-
-function hostMatches(host, site) {
-    const h = String(host || '').toLowerCase();
-    const s = String(site || '').toLowerCase();
-    return Boolean(h && s) && (h === s || h.endsWith(`.${s}`));
 }
 
 function isFresh(publishedAt, freshness, at) {
@@ -224,7 +218,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         if (requested.owner) filters.owner = requested.owner;
         if (requested.type) filters.type = requested.type;
         if (requested.lang) filters.language = requested.lang;
-        if (requested.site) filters.site = String(requested.site).toLowerCase();
+        if (requested.site) filters.site = normalizeSite(requested.site);
         return filters;
     }
 
@@ -282,7 +276,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         }
         return (async () => {
             const started = now();
-            const site = requested.site ? { site: String(requested.site).toLowerCase() } : {};
+            const site = requested.site ? { site: normalizeSite(requested.site) } : {};
             const pages = await Promise.all(matchers.map((m) => searcher.run({
                 text: q, filters: { facets: [], ...m, ...site }, viewer, limit, noEmbed,
             })));
@@ -311,13 +305,13 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         const explain = [];
         const merged = [];
         const seen = new Set();
-        const siteNeedle = site ? String(site).toLowerCase() : null;
+        const siteNeedle = normalizeSite(site) || null;
         const threshold = Math.min(limit, 3);
         // standard stops climbing once earlier steps found enough; deep runs every step.
         const enough = () => depth !== 'deep' && merged.length >= threshold;
         const matchesSite = (r) => {
             if (!siteNeedle) return true;
-            const host = r && r.site ? String(r.site).toLowerCase() : hostOf(r && r.url);
+            const host = hostOf(r && r.url);
             return hostMatches(host, siteNeedle);
         };
 
@@ -344,13 +338,20 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             const started = now();
             const owners = (Array.isArray(fabric.openIndexOwners) ? fabric.openIndexOwners : ['sources'])
                 .filter((o) => typeof o === 'string' && o);
-            const pages = await Promise.all(owners.map((owner) => searcher.run({
+            const pages = await Promise.allSettled(owners.map(async (owner) => searcher.run({
                 text: q, filters: { facets: [], owner, ...(siteNeedle ? { site: siteNeedle } : {}) }, viewer, limit, noEmbed,
             })));
             const stepResults = [];
             const at = now();
+            let anyIndex = false;
             for (const page of pages) {
-                for (const doc of page.results || []) {
+                if (page.status === 'rejected') {
+                    // Keep other scopes and a healthy owner index when one read fails.
+                    row('open_index', { ok: false, count: 0, ms: msSince(started, now) });
+                    continue;
+                }
+                anyIndex = true;
+                for (const doc of page.value.results || []) {
                     const r = openIndexResult(doc, at);
                     if (r && matchesSite(r)) stepResults.push(r);
                     if (stepResults.length >= limit) break;
@@ -358,7 +359,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
                 if (stepResults.length >= limit) break;
             }
             const added = add(stepResults);
-            row('open_index', { ok: true, count: added.length, ms: msSince(started, now) });
+            if (anyIndex) row('open_index', { ok: true, count: added.length, ms: msSince(started, now) });
         }
 
         async function ladder(step, providers, { paid, v2 = false }) {
@@ -387,9 +388,8 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             }
 
             // A site filter must not lose a valid host hit behind a provider's global top-`limit` cap. The v2 request
-            // carries include_domains; the legacy research endpoint has no domain filter, so ask it for a wider list
-            // and a site-scoped query (web.research drops back to its supported 20 if the provider refuses the wider ask).
-            const providerLimit = siteNeedle ? Math.max(limit, v2 ? 20 : 60) : limit;
+            // carries include_domains; legacy uses a site-scoped query and its actual maximum of 20.
+            const providerLimit = siteNeedle ? Math.max(limit, 20) : limit;
             const r = v2
                 ? await web.search(q, { depth, limit: providerLimit, site, freshness })
                 : await web.research(q, { providers, limit: providerLimit, site });
@@ -436,11 +436,11 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         const depth = body.depth || 'standard';
         const limit = body.limit || 20;
         const cursor = body.cursor;
-        const requested = body.filters || {};
-        const site = requested.site || null;
+        const site = normalizeSite(body.filters?.site) || null;
+        const requested = { ...body.filters, ...(site ? { site } : {}) };
         const askedForAnswer = body.answer === true;
 
-        const runs = await Promise.all(scopes.map((scope) => {
+        const runs = await Promise.allSettled(scopes.map(async (scope) => {
             if (scope === 'network') return runNetwork({ q, viewer, limit, cursor, requested, noEmbed });
             if (scope === 'mine') return runMine({ q, viewer, limit, cursor, requested, noEmbed });
             if (scope === 'web') return runWeb({ q, viewer, limit, freshness, site, depth, noEmbed });
@@ -451,7 +451,13 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         let explain = [];
         const cursors = {};
         for (let i = 0; i < scopes.length; i++) {
-            const run = runs[i];
+            const entry = runs[i];
+            if (entry.status === 'rejected') {
+                if (entry.reason instanceof QueryError) throw entry.reason;
+                explain.push({ scope: scopes[i], step: 'index', ok: false, count: 0 });
+                continue;
+            }
+            const run = entry.value;
             results.push(...run.results);
             explain.push(...run.explain);
             if (run.next_cursor) cursors[scopes[i]] = run.next_cursor;
@@ -461,7 +467,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         // (the web ladder already scopes by host, and the network scope's per-site facade relies on this too).
         const at = now();
         if (freshness !== 'any') results = results.filter((r) => isFresh(r.published_at, freshness, at));
-        if (site) results = results.filter((r) => hostMatches(r.site || hostOf(r.url), site));
+        if (site) results = results.filter((r) => hostMatches(hostOf(r.url), site));
         results = results.slice(0, MAX_RESULTS);
 
         const groups = {};

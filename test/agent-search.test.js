@@ -30,13 +30,13 @@ const queryHttp = (base, path, body, { headers = {}, chunks = null } = {}) => ne
 
 t('boot and index public, other-host and private documents', async () => {
     svc = await boot();
-    await svc.store.apply(doc({ id: 'solstice-wiki', title: 'Solstice migration guide', body: 'solstice public body about migration', canonical_url: 'https://openvibe.wiki/p/solstice' }));
-    await svc.store.apply(doc({ id: 'solstice-blog', owner: 'blog', type: 'post', title: 'Solstice notes', body: 'solstice notes from the blog', canonical_url: 'https://openvibe.blog/p/solstice-notes' }));
-    await svc.store.apply(doc({ id: 'solstice-private', visibility: 'private', acl: { subjects: [alice] }, title: 'Solstice private notes', body: 'solstice secret body', canonical_url: 'https://openvibe.wiki/p/solstice-private' }));
+    await svc.store.apply(doc({ id: 'solstice-wiki', title: 'Solstice migration guide', body: 'solstice public body about migration', canonical_url: 'https://openvibe.wiki/w/fixtures/solstice' }));
+    await svc.store.apply(doc({ id: 'solstice-blog', owner: 'blog', type: 'post', title: 'Solstice notes', body: 'solstice notes from the blog', canonical_url: 'https://openvibe.blog/@fixtures/solstice-notes' }));
+    await svc.store.apply(doc({ id: 'solstice-private', visibility: 'private', acl: { subjects: [alice] }, title: 'Solstice private notes', body: 'solstice secret body', canonical_url: 'https://openvibe.wiki/w/fixtures/solstice-private' }));
     await svc.store.apply(doc({ id: 'external-web', owner: 'sources', type: 'item', title: 'External page', body: 'externalunique passage', canonical_url: 'https://example.com/page' }));
     await svc.store.apply(doc({ id: 'root-query', owner: 'sources', type: 'item', title: 'Root query page', body: 'rootquery passage', canonical_url: 'https://example.com?campaign=1' }));
-    await svc.store.apply(doc({ id: 'sitefilter-wiki', title: 'Sitefilter wiki top', body: 'sitefilter query words', canonical_url: 'https://openvibe.wiki/p/sitefilter' }));
-    await svc.store.apply(doc({ id: 'sitefilter-blog', title: 'Blog result', body: 'sitefilter query words', canonical_url: 'https://openvibe.blog/p/sitefilter' }));
+    await svc.store.apply(doc({ id: 'sitefilter-wiki', title: 'Sitefilter wiki top', body: 'sitefilter query words', canonical_url: 'https://openvibe.wiki/w/fixtures/sitefilter' }));
+    await svc.store.apply(doc({ id: 'sitefilter-blog', title: 'Blog result', body: 'sitefilter query words', canonical_url: 'https://openvibe.blog/@fixtures/sitefilter' }));
     await svc.store.apply(doc({ id: 'twin-pics-picture', title: 'Pics picture', body: 'twinpath words', canonical_url: 'https://openvibe.pics/i/AbCdEfGh' }));
     await svc.store.apply(doc({ id: 'twin-pics-terms', title: 'Pics terms', body: 'twinpath words', canonical_url: 'https://openvibe.pics/terms' }));
     await svc.store.apply(doc({ id: 'twin-video-watch', title: 'Video watch', body: 'twinpath words', canonical_url: 'https://openvibe.video/watch?v=123' }));
@@ -45,6 +45,8 @@ t('boot and index public, other-host and private documents', async () => {
     await svc.store.apply(doc({ id: 'twin-download-safety', title: 'Download safety', body: 'twinpath words', canonical_url: 'https://openvibe.download/safety' }));
     await svc.store.apply(doc({ id: 'twin-download-share', title: 'Download share', body: 'twinpath words', canonical_url: 'https://openvibe.download/s/abc123' }));
     await svc.store.apply(doc({ id: 'twin-wiki-api', title: 'Wiki API', body: 'twinpath words', canonical_url: 'https://openvibe.wiki/api/private' }));
+    await svc.store.apply(doc({ id: 'twin-wiki-search', title: 'Wiki search', body: 'wikiexcludedtwin route words', canonical_url: 'https://openvibe.wiki/search' }));
+    await svc.store.apply(doc({ id: 'twin-blog-alias', title: 'Blog short route', body: 'wikiexcludedtwin route words', canonical_url: 'https://openvibe.blog/p/short-alias' }));
     await svc.store.apply(doc({ id: 'twin-wiki-login', title: 'Wiki login', body: 'twinpath words', canonical_url: 'https://openvibe.wiki/login' }));
 });
 
@@ -58,8 +60,8 @@ t('anonymous GET returns Markdown passages with known twins and no fabricated sc
     assert.match(r.headers.get('vary'), /Cookie/);
     const text = await r.text();
     assert.match(text, /^# Search results for: "solstice"/);
-    assert.match(text, /## https:\/\/openvibe\.wiki\/p\/solstice\.md\n/);
-    assert.match(text, /## https:\/\/openvibe\.blog\/p\/solstice-notes\.md\n/);
+    assert.match(text, /## https:\/\/openvibe\.wiki\/w\/fixtures\/solstice\.md\n/);
+    assert.match(text, /## https:\/\/openvibe\.blog\/@fixtures\/solstice-notes\.md\n/);
     assert.ok(!text.includes('score: 0.00'), 'missing scores are omitted, never fabricated as 0.00');
     assert.match(text, /solstice public body about migration|Solstice migration guide/);
     assert.ok(!text.includes('solstice secret body') && !text.includes('solstice-private'), 'anonymous sees no private document');
@@ -79,8 +81,8 @@ t('external canonical URLs stay canonical and site filters apply before per-scop
     const filtered = await fetch(`${svc.base}/.well-known/search?q=sitefilter&site=openvibe.blog&limit=1&scopes=network`);
     assert.equal(filtered.status, 200);
     const filteredText = await filtered.text();
-    assert.match(filteredText, /openvibe\.blog\/p\/sitefilter\.md/);
-    assert.ok(!filteredText.includes('openvibe.wiki/p/sitefilter'), 'a valid site hit is not lost behind an unrelated top result');
+    assert.match(filteredText, /openvibe\.blog\/@fixtures\/sitefilter\.md/);
+    assert.ok(!filteredText.includes('openvibe.wiki/w/fixtures/sitefilter'), 'a valid site hit is not lost behind an unrelated top result');
     const rootQuery = await fetch(`${svc.base}/.well-known/search?q=rootquery&site=example.com&scopes=network`);
     assert.equal(rootQuery.status, 200);
     assert.match(await rootQuery.text(), /https:\/\/example\.com\?campaign=1/, 'site filter matches a root URL carrying a query');
@@ -90,17 +92,17 @@ t('site= narrows the network fabric results to that host', async () => {
     const onlyBlog = await fetch(`${svc.base}/.well-known/search?q=solstice&site=openvibe.blog`);
     assert.equal(onlyBlog.status, 200);
     const text = await onlyBlog.text();
-    assert.match(text, /openvibe\.blog\/p\/solstice-notes\.md/);
-    assert.ok(!text.includes('openvibe.wiki/p/solstice.md'), 'other host excluded');
+    assert.match(text, /openvibe\.blog\/@fixtures\/solstice-notes\.md/);
+    assert.ok(!text.includes('openvibe.wiki/w/fixtures/solstice.md'), 'other host excluded');
 });
 
 t('canonical URLs keep restricted documents and unsupported paths canonical', async () => {
     const signedIn = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=network&limit=10`, { headers: { authorization: `Bearer ${asAlice.token}` } });
     assert.equal(signedIn.status, 200);
     const signedText = await signedIn.text();
-    assert.match(signedText, /## https:\/\/openvibe\.wiki\/p\/solstice-private\n/, 'a private network hit keeps its canonical URL');
+    assert.match(signedText, /## https:\/\/openvibe\.wiki\/w\/fixtures\/solstice-private\n/, 'a private network hit keeps its canonical URL');
     assert.ok(!signedText.includes('solstice-private.md'), 'no twin is invented for a restricted document in the network scope');
-    assert.match(signedText, /https:\/\/openvibe\.wiki\/p\/solstice\.md/, 'a public known twin still renders its .md twin');
+    assert.match(signedText, /https:\/\/openvibe\.wiki\/w\/fixtures\/solstice\.md/, 'a public known twin still renders its .md twin');
 
     const paths = await fetch(`${svc.base}/.well-known/search?q=twinpath&scopes=network&limit=10`);
     assert.equal(paths.status, 200);
@@ -117,12 +119,66 @@ t('canonical URLs keep restricted documents and unsupported paths canonical', as
     assert.ok(!text.includes('openvibe.pics/i/AbCdEfGh.md') && !text.includes('openvibe.video/@alice.md') && !text.includes('openvibe.download/s/abc123.md') && !text.includes('openvibe.wiki/api/private.md') && !text.includes('openvibe.wiki/login.md'));
 });
 
+t('unknown public routes stay canonical and www agrees with bare before limits', async () => {
+    const headers = { authorization: 'Bearer ' + userToken({ aud: ['openvibe.search'] }) };
+    const paths = await fetch(svc.base + '/.well-known/search?q=wikiexcludedtwin&scopes=network', { headers });
+    const text = await paths.text();
+    assert.ok(text.includes('## https://openvibe.wiki/search\n'));
+    assert.ok(text.includes('## https://openvibe.blog/p/short-alias\n'));
+    assert.ok(!text.includes('search.md') && !text.includes('short-alias.md'));
+    const bare = await fetch(svc.base + '/.well-known/search?q=sitefilter&site=openvibe.blog&scopes=network&limit=1', { headers });
+    const www = await fetch(svc.base + '/.well-known/search?q=sitefilter&site=www.openvibe.blog&scopes=network&limit=1', { headers });
+    const bareText = await bare.text();
+    assert.ok(bareText.includes('Blog result'));
+    assert.equal(await www.text(), bareText);
+});
+
+t('auth refusals never lose no-store or credential variance on GET, HEAD and QUERY', async () => {
+    const expired = userToken({ subjectId: alice, aud: ['openvibe.search'], exp: 1 });
+    const headers = { authorization: 'Bearer ' + expired };
+    for (const method of ['GET', 'HEAD']) {
+        const r = await fetch(svc.base + '/.well-known/search?q=solstice', { method, headers });
+        assert.equal(r.status, 401);
+        assert.equal(r.headers.get('cache-control'), 'no-store');
+        for (const name of ['Accept', 'Authorization', 'Cookie', 'X-OV-Subject', 'X-OV-Groups', 'X-OV-Entitlements']) {
+            assert.ok(r.headers.get('vary').split(/,\s*/).includes(name), method + ' varies on ' + name);
+        }
+        if (method === 'HEAD') assert.equal(await r.text(), '');
+    }
+    const q = await queryHttp(svc.base, '/.well-known/search', 'solstice', { headers });
+    assert.equal(q.status, 401);
+    assert.equal(q.headers['cache-control'], 'no-store');
+    assert.match(q.headers.vary, /Authorization/);
+});
+
+t('an open-index exception preserves Network passages, but web-only is temporarily unavailable', async () => {
+    const headers = { authorization: 'Bearer ' + userToken({ aud: ['openvibe.search'] }) };
+    const old = svc.engine.search;
+    svc.engine.search = async params => {
+        if (params.filters.owner === 'sources') throw new Error('fixture index failure');
+        return old(params);
+    };
+    try {
+        const partial = await fetch(svc.base + '/.well-known/search?q=solstice', { headers });
+        assert.equal(partial.status, 200);
+        const text = await partial.text();
+        assert.match(text, /Solstice migration guide/);
+        assert.match(text, /web search is temporarily unavailable/);
+        const web = await fetch(svc.base + '/.well-known/search?q=solstice&scopes=web', { headers });
+        assert.equal(web.status, 503);
+        assert.equal(web.headers.get('retry-after'), '30');
+        const empty = await web.text();
+        assert.match(empty, /temporarily unavailable/);
+        assert.ok(!empty.includes('not indexed') && !empty.includes('matched nothing'));
+    } finally { svc.engine.search = old; }
+});
+
 t('signed-in callers keep fabric rules and are never publicly cached', async () => {
     const mine = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=mine`, { headers: { authorization: `Bearer ${asAlice.token}` } });
     assert.equal(mine.status, 200);
     assert.equal(mine.headers.get('cache-control'), 'no-store');
     const mineText = await mine.text();
-    assert.match(mineText, /## https:\/\/openvibe\.wiki\/p\/solstice-private\n/);
+    assert.match(mineText, /## https:\/\/openvibe\.wiki\/w\/fixtures\/solstice-private\n/);
     assert.ok(!mineText.includes('solstice-private.md'), 'private Wiki hits keep canonical URLs, not nonexistent twins');
     const limitedMine = await fetch(`${svc.base}/.well-known/search?q=solstice&scopes=mine&limit=1`, { headers: { authorization: `Bearer ${asAlice.token}` } });
     assert.match(await limitedMine.text(), /solstice-private/, 'private mine hit is not hidden behind a public row under limit 1');
@@ -141,7 +197,7 @@ t('QUERY plain text/JSON, empty/huge, bad scope, malformed JSON, bytes cap and s
     assert.match(q.text, /Solstice migration guide/);
     const json = await queryHttp(svc.base, '/.well-known/search', JSON.stringify({ q: 'solstice', limit: 2, site: 'openvibe.blog' }), { headers: { 'content-type': 'application/json' } });
     assert.equal(json.status, 200);
-    assert.match(json.text, /openvibe\.blog\/p\/solstice-notes\.md/);
+    assert.match(json.text, /openvibe\.blog\/@fixtures\/solstice-notes\.md/);
     const utf = Buffer.from('caf\u00e9 \u65e5\u672c', 'utf8');
     const split = await queryHttp(svc.base, '/.well-known/search', null, { chunks: [utf.subarray(0, 3), utf.subarray(3, 5), utf.subarray(5)] });
     assert.equal(split.status, 200);
@@ -258,7 +314,7 @@ t('HEAD never starts an embedding client on cold or warm paths (anonymous, beare
     };
     const hy = await boot({ vectorStore: vectors, embeddingClient });
     try {
-        await hy.store.apply(doc({ id: 'hybrid-head', title: 'Hybrid head test', body: 'hybridhead words', canonical_url: 'https://openvibe.wiki/p/hybrid-head' }));
+        await hy.store.apply(doc({ id: 'hybrid-head', title: 'Hybrid head test', body: 'hybridhead words', canonical_url: 'https://openvibe.wiki/w/fixtures/hybrid-head' }));
         const cold = await fetch(`${hy.base}/.well-known/search?q=hybridhead&scopes=network`, { method: 'HEAD' });
         assert.equal(cold.status, 200);
         assert.equal(cold.headers.get('etag'), null, 'cold hybrid HEAD sends no validator for the GET representation');
