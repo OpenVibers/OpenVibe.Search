@@ -227,6 +227,30 @@ t('the filter chips are a finger\'s target on a touch screen (UI note #848)', as
     assert.ok(base >= 0 && touch > base, 'a 44 px chip on a touch screen, after the 36 px base rule so it wins');
 });
 
+// The review of #511: a page whose results were all shown before said "No more results." above its More link.
+t('an empty page that still has a next cursor says more results follow, not that they ended', async () => {
+    const express = require('express');
+    const { pageRouter } = require('../server/web/page');
+    const answers = [{ results: [], next_cursor: 'more' }, { results: [], next_cursor: null }];
+    const app = express();
+    app.use(pageRouter({ searcher: { run: async () => ({ ...answers.shift(), explain: { ranking: 'hybrid' } }) }, auth: { viewer: async () => null } }));
+    const server = await new Promise((resolve) => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
+    try {
+        const base = `http://127.0.0.1:${server.address().port}`;
+        const get = (p) => request(base, 'GET', p, { headers: { Accept: 'text/html' } });
+        const middle = await get('/?q=kite&cursor=abc');
+        assert.strictEqual(middle.status, 200, middle.text);
+        assert.ok(!/No more results/.test(middle.text), 'not the end');
+        assert.match(middle.text, /More results follow\./);
+        assert.match(middle.text, /<a class="more" href="\/\?q=kite&amp;cursor=more">More results<\/a>/);
+        const end = await get('/?q=kite&cursor=more');
+        assert.match(end.text, /No more results\./);
+        assert.ok(!/class="more"/.test(end.text));
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+});
+
 t('shutdown', async () => { await svc.stop(); });
 
 t.run();

@@ -138,8 +138,13 @@ relevance still decides, and between comparably relevant documents the newer one
 cursor carries its first page's clock, so later pages rank on the same scores. The hybrid path fuses the
 keyword and vector top 100 by RRF and then applies the same tiers to the fused list
 (`test/freshness.test.js`, `test/ranking.test.js`). When more than 100 documents match, the fused
-list's last page does not end the answer: its cursor continues with the keyword matches past the
-100th, in keyword order, skipping any the vector side already showed (`test/hybrid.test.js`).
+list's last page does not end the answer: the same pages go on with the keyword matches past the
+100th, in keyword order, skipping any the fused list already held, and `next_cursor` is null only when
+nothing more matches. A hybrid answer is bound to its first page's vector list (`hybrid_bindings`,
+kept a day, `server/fabric/bindings.js`): later pages never ask the vector side again, so a vector
+list that changes, fails or comes back between two pages neither replays nor loses a result, and a
+result identity (owner and title) is shown once across the whole answer. A keyword answer's cursor
+stays keyword when the vectors come back (`test/hybrid.test.js`).
 
 ### Saved searches
 
@@ -371,7 +376,7 @@ the `search.document.removed` event it records:
 
 - the index document contract (`search.index-document@1`, released in openvibe-contracts v0.12.0; proposal in [docs/contracts-proposal/](docs/contracts-proposal/))
 - `documents`, `doc_acl`, `doc_facets`, `search_fts` (the full-text index), `idempotency_receipts`,
-  `ingest_rejections`, `service_outbox` (the SDK outbox), `removals`, `cdn_purges`, `saved_searches` (PostgreSQL, schema in
+  `ingest_rejections`, `service_outbox` (the SDK outbox), `removals`, `cdn_purges`, `saved_searches`, `hybrid_bindings` (PostgreSQL, schema in
   [migrations/](migrations/); engine decision in [docs/adr-engine.md](docs/adr-engine.md))
 - `event_outbox` remains for the N-1 rollback window; the expand migration copies its pending rows to `service_outbox`.
 - the query API, its ranking and ACL filtering, the search page and saved searches; deletion and

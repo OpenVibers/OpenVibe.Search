@@ -31,6 +31,7 @@ const { createNetworkSender, startSubscriptions } = require('openvibe-sdk/accoun
 const { createPgVectorStore } = require('./fabric/vector-store');
 const { createEmbeddingClient } = require('./fabric/embed');
 const { createEmbedder } = require('./fabric/embedder');
+const { createBindings } = require('./fabric/bindings');
 
 async function start({ config, db: givenDb = null, now = () => Date.now(), fetchImpl = globalThis.fetch, networkPush = null, log = console, listen = true, vectorStore: givenVectorStore = null, embeddingClient: givenEmbeddings = null, embedder: givenEmbedder = null } = {}) {
     config = config || load();
@@ -61,7 +62,8 @@ async function start({ config, db: givenDb = null, now = () => Date.now(), fetch
     const vectorStore = givenVectorStore || createPgVectorStore({ db, model: config.embed.model, dim: config.embed.dim });
     const embeddingClient = givenEmbeddings || createEmbeddingClient({ config, fetchImpl, now, log });
     const embedder = givenEmbedder || createEmbedder({ db, vectors: vectorStore, embeddings: embeddingClient, config, now, log });
-    const searcher = createSearcher({ config, store, engine, vectorStore, embeddings: embeddingClient, now });
+    // A hybrid answer's later pages read its first page's vector list (server/fabric/bindings.js).
+    const searcher = createSearcher({ config, store, engine, vectorStore, embeddings: embeddingClient, bindings: createBindings({ db, now }), now });
     // Code search sources (server/code): the registry persists the console's switches; the deep mode
     // spends at most two AI runs per signed-in question and is off when the AI client secret is unset.
     const codeRegistry = await createCodeRegistry({ config, db, fetchImpl, now, log }).load();

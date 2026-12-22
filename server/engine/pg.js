@@ -328,6 +328,23 @@ function createEngine(db, { freshness = { weight: 1, halfLifeDays: 30 } } = {}) 
             ORDER BY rank, importance DESC, recency DESC, rid LIMIT @limit`).all(params);
     }
 
+    /**
+     * Which of these rids the vector side may name: public listed, not deleted and inside the filters, the same rule
+     * as the vector store's nearest (server/fabric/vector-store.js). A hybrid answer's later pages rebuild its fused
+     * list from the first page's vector list (server/fabric/bindings.js); this keeps that list from showing a document
+     * that has since left the public listed set.
+     */
+    async function listed({ rids, filters = {} }) {
+        const out = new Set();
+        if (!rids.length) return out;
+        const params = { l_rids: rids.map(Number) };
+        const where = filterClause(filters, params);
+        const rows = await db.prepare(`SELECT d.rid AS rid FROM documents d
+            WHERE d.rid = ANY(@l_rids::bigint[]) AND d.deleted = 0 AND d.exposure = ${EXPOSURE.public_listed}${where}`).all(params);
+        for (const r of rows) out.add(Number(r.rid));
+        return out;
+    }
+
     async function counts() {
         const rows = await db.prepare('SELECT audience, COUNT(*)::int AS n FROM search_fts GROUP BY audience').all();
         const of = (a) => (rows.find((r) => Number(r.audience) === a) || { n: 0 }).n;
@@ -357,7 +374,7 @@ function createEngine(db, { freshness = { weight: 1, halfLifeDays: 30 } } = {}) 
         return { rebuilt };
     }
 
-    return { name: 'postgresql-fts', put, remove, search, browse, facetCounts, suggest, counts, reconcile, freshness, wordWeights };
+    return { name: 'postgresql-fts', put, remove, search, browse, facetCounts, suggest, listed, counts, reconcile, freshness, wordWeights };
 }
 
 // ── Relaxed queries: how much a word says ────────────────────

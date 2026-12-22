@@ -16,6 +16,7 @@ const protectedResource = require('./protected-resource');
 const { createQueryCache } = require('./fabric/cache');
 const { createWebProviders } = require('./fabric/web');
 const { createFabric } = require('./fabric');
+const { createBindings } = require('./fabric/bindings');
 const { createFrontData } = require('./web/front-data');
 const { savedRouter } = require('./api/saved');
 const { createTrending, trendingRouter, siteSet } = require('./trending');
@@ -90,7 +91,7 @@ function createApp({ config, db, store, engine, auth, outbox, purges, purger, sa
     // GET /release.json (ADR-016) and POST /release-metrics (open tabs' update reports into /metrics).
     release.mount(app, { registry: metrics.registry });
 
-    const searcher = givenSearcher || createSearcher({ config, store, engine, vectorStore, embeddings, now });
+    const searcher = givenSearcher || createSearcher({ config, store, engine, vectorStore, embeddings, bindings: createBindings({ db, now }), now });
     // One per-actor limiter for the API routes below (server/actor-limits.js); the Events webhook,
     // health, ready, release.json and metrics above are never limited.
     const limits = createLimits({ config, now: now || (() => Date.now()), registry: metrics.registry, log });
