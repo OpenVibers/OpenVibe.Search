@@ -461,6 +461,100 @@ t('HEAD omits its validator on a cold web fallback where GET spends and answers 
     } finally { await wh.stop(); }
 });
 
+t('a total index outage is never an empty success: JSON GET/POST 503, MCP tool error, Markdown 503; partial and empty stay 200', async () => {
+    const { request } = require('./helpers');
+    const token = userToken({ aud: ['openvibe.search'] });
+    const mcpSearch = (args, id) => request(svc.base, 'POST', '/mcp', { token, body: { jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'openvibe_search', arguments: args } } });
+    const original = svc.engine.search;
+    try {
+        svc.engine.search = async () => { throw new Error('fixture index outage'); };
+        for (const scopes of ['network', 'network,web']) {
+            const get = await request(svc.base, 'GET', '/api/v1/query?' + new URLSearchParams({ q: 'solstice', scopes }), { token });
+            assert.equal(get.status, 503, `GET ${scopes}: an outage is not an empty 200`);
+            assert.equal(get.body.code, 'search.unavailable');
+            assert.equal(get.headers.get('retry-after'), '30');
+            const post = await request(svc.base, 'POST', '/api/v1/query', { token, body: { q: 'solstice', scopes: scopes.split(',') } });
+            assert.equal(post.status, 503, `POST ${scopes}`);
+            assert.equal(post.body.code, 'search.unavailable');
+        }
+        const tool = await mcpSearch({ q: 'solstice', scopes: ['network', 'web'] }, 41);
+        assert.equal(tool.status, 200, tool.text);
+        assert.equal(tool.body.result.isError, true, 'MCP says the tool failed, not that nothing matched');
+        assert.match(tool.body.result.content[0].text, /temporarily unavailable/);
+        assert.equal(tool.body.result.structuredContent, undefined);
+        const md = await fetch(`${svc.base}/.well-known/search?q=solstice`, { headers: { authorization: 'Bearer ' + token } });
+        assert.equal(md.status, 503);
+        assert.equal(md.headers.get('retry-after'), '30');
+        assert.match(await md.text(), /network search is temporarily unavailable/);
+
+        // One failed index read with a healthy sibling: the sibling's hits, and the failed step named.
+        svc.engine.search = async (params) => {
+            if (params.filters.owner === 'sources') throw new Error('fixture open-index failure');
+            return original(params);
+        };
+        const partial = await request(svc.base, 'GET', '/api/v1/query?' + new URLSearchParams({ q: 'solstice', scopes: 'network,web' }), { token });
+        assert.equal(partial.status, 200);
+        assert.ok(partial.body.results.some((r) => r.url === 'https://openvibe.wiki/w/fixtures/solstice'));
+        assert.equal(partial.body.route.explain.find((e) => e.step === 'open_index').ok, false);
+        const partialTool = await mcpSearch({ q: 'solstice', scopes: ['network', 'web'] }, 42);
+        assert.equal(partialTool.body.result.isError, false);
+        assert.ok(partialTool.body.result.structuredContent.results.length > 0);
+    } finally { svc.engine.search = original; }
+
+    // A healthy index that matches nothing is a genuine empty answer on every surface.
+    const empty = await request(svc.base, 'GET', '/api/v1/query?q=unmatchedoutagefixture', { token });
+    assert.equal(empty.status, 200);
+    assert.deepEqual(empty.body.results, []);
+    const emptyTool = await mcpSearch({ q: 'unmatchedoutagefixture' }, 43);
+    assert.equal(emptyTool.body.result.isError, false);
+    const emptyMd = await fetch(`${svc.base}/.well-known/search?q=unmatchedoutagefixture&scopes=network`, { headers: { authorization: 'Bearer ' + token } });
+    assert.equal(emptyMd.status, 200);
+    assert.match(await emptyMd.text(), /No public passages matched/);
+});
+
+t('discovery to search: agent.json and the RFC 9727 api-catalog advertise /.well-known/search, and it answers', async () => {
+    const SEARCH = 'https://search.openvibe.network/.well-known/search';
+    // openvibe-sdk/agent discover(): the manifest's `search` (string or { url }), else a catalog entry's `search` links.
+    const endpointOf = (origin, manifest, catalog) => {
+        const candidates = [];
+        if (manifest && typeof manifest.search === 'string') candidates.push(manifest.search);
+        if (manifest && manifest.search && typeof manifest.search === 'object') candidates.push(manifest.search.url || manifest.search.endpoint);
+        for (const entry of (catalog && Array.isArray(catalog.linkset) ? catalog.linkset : [])) {
+            if (entry && Array.isArray(entry.search)) for (const link of entry.search) candidates.push(link && link.href);
+        }
+        for (const c of candidates) { if (c) { try { return new URL(c, origin).href; } catch { /* next */ } } }
+        return null;
+    };
+    const m = await fetch(`${svc.base}/.well-known/agent.json`, { headers: { accept: 'application/json' } });
+    assert.equal(m.status, 200);
+    const manifest = await m.json();
+    assert.equal(manifest.search, SEARCH, 'the manifest names the search endpoint');
+    assert.equal(manifest.id, 'search');
+    assert.equal(manifest.mcp.url, 'https://search.openvibe.network/mcp', 'the shared manifest fields are kept');
+
+    const c = await fetch(`${svc.base}/.well-known/api-catalog`, { headers: { accept: 'application/linkset+json, application/json;q=0.8' } });
+    assert.equal(c.status, 200);
+    assert.match(c.headers.get('content-type'), /^application\/linkset\+json/);
+    assert.match(c.headers.get('link'), /<https:\/\/search\.openvibe\.network\/\.well-known\/api-catalog>; rel="api-catalog"/);
+    const catalog = await c.json();
+    assert.ok(catalog.linkset.some((e) => Array.isArray(e.item) && e.item.some((l) => l.href === SEARCH)), 'the catalog lists the endpoint');
+    const head = await fetch(`${svc.base}/.well-known/api-catalog`, { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), '');
+
+    const origin = 'https://search.openvibe.network';
+    assert.equal(endpointOf(origin, manifest, null), SEARCH, 'discovery from the manifest alone');
+    assert.equal(endpointOf(origin, null, catalog), SEARCH, 'discovery from the catalog alone');
+    const found = new URL(endpointOf(origin, manifest, catalog));
+    // Its own caller: the anonymous fabric budget is spent by the tests above.
+    const r = await fetch(`${svc.base}${found.pathname}?q=solstice&scopes=network`, { headers: { authorization: 'Bearer ' + userToken({ aud: ['openvibe.search'] }) } });
+    assert.equal(r.status, 200);
+    assert.match(await r.text(), /Solstice migration guide/, 'the discovered endpoint answers the search');
+
+    const llms = await (await fetch(`${svc.base}/llms.txt`)).text();
+    assert.ok(llms.includes('/.well-known/search?q=') && llms.includes('/.well-known/api-catalog'), 'llms.txt names both');
+});
+
 t('cleanup', async () => { await svc.stop(); });
 
 t.run();

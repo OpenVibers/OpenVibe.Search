@@ -15,7 +15,7 @@
  * into its HTML.
  */
 const contracts = require('openvibe-contracts');
-const { QueryError } = require('../api/query');
+const { QueryError, UnavailableError } = require('../api/query');
 const { cacheKey } = require('./cache');
 const { hostOf, hostMatches, normalizeSite, validSite, SCOPED_INCOMPLETE, plainText, PRICE_USD, V2 } = require('./web');
 
@@ -298,7 +298,10 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             const explain = pages.length
                 ? [withRanking({ scope, step: 'index', ok: true, count: results.length, ms }, pages[0])]
                 : [];
-            if (pages.length !== settled.length) explain.push({ scope, step: 'index', ok: false, count: 0, ms });
+            if (pages.length !== settled.length) {
+                for (const entry of settled) if (entry.status === 'rejected') log.warn(`[fabric] ${scope} index read: ${entry.reason && entry.reason.message}`);
+                explain.push({ scope, step: 'index', ok: false, count: 0, ms });
+            }
             return { results, next_cursor: null, explain };
         })();
     }
@@ -350,6 +353,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             for (const page of pages) {
                 if (page.status === 'rejected') {
                     // Keep other scopes and a healthy owner index when one read fails.
+                    log.warn(`[fabric] open index read: ${page.reason && page.reason.message}`);
                     row('open_index', { ok: false, count: 0, ms: msSince(started, now) });
                     continue;
                 }
@@ -431,7 +435,8 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
 
     /**
      * Answer one request. Validation, defaults and QueryError are the API's contract; this function
-     * never throws for a scope the caller may not use (that is a route.explain row).
+     * never throws for a scope the caller may not use (that is a route.explain row). UnavailableError: an
+     * index read failed and no scope answered at all (an outage, never an empty 200).
      */
     async function query(body, viewer, options = {}) {
         viewer = viewer || { kind: 'anonymous', subject: null };
@@ -470,6 +475,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             const entry = runs[i];
             if (entry.status === 'rejected') {
                 if (entry.reason instanceof QueryError) throw entry.reason;
+                log.warn(`[fabric] ${scopes[i]} index read: ${entry.reason && entry.reason.message}`);
                 explain.push({ scope: scopes[i], step: 'index', ok: false, count: 0 });
                 continue;
             }
@@ -488,6 +494,17 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
 
         const groups = {};
         for (const scope of scopes) groups[scope] = results.filter((r) => r.scope === scope).length;
+
+        // A failed index read keeps the healthy scopes' hits (a partial answer, its row ok: false). But when an index
+        // read failed and nothing else answered (no step ok, nothing found), the empty list is an outage, not "no
+        // matches": every caller must be able to tell the two apart, so the fabric throws as it did before.
+        const indexFailed = explain.some((e) => (e.step === 'index' || e.step === 'open_index') && e.ok === false && !e.skipped);
+        const answered = results.length > 0 || explain.some((e) => e.ok === true || Number(e.count) > 0);
+        if (indexFailed && !answered) {
+            throw new UnavailableError('the search index is temporarily unavailable', {
+                results: [], groups, route: { explain: explain.slice(0, MAX_EXPLAIN) },
+            });
+        }
 
         if (askedForAnswer) {
             explain.push({ scope: scopes[0], step: 'answer', ok: false, skipped: 'answers are not on yet' });

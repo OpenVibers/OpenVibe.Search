@@ -44,6 +44,16 @@ class QueryError extends Error {
     constructor(code, detail) { super(detail); this.code = code; }
 }
 
+/**
+ * Nothing could be searched: every index read the request needed failed and no other step answered (the Search
+ * Fabric, server/fabric/index.js). Not an empty answer: the API says 503 and when to ask again. `answer` carries the
+ * route.explain rows, so a caller can still say which scope was unavailable.
+ */
+class UnavailableError extends Error {
+    constructor(detail, answer = null) { super(detail); this.code = 'search.unavailable'; this.answer = answer; }
+}
+const RETRY_AFTER_S = 30;
+
 function one(v) {
     return Array.isArray(v) ? v[0] : v;
 }
@@ -394,7 +404,7 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
 }
 
 /**
- * Wraps a handler: resolves the viewer (AuthError → problem), no-store, QueryError → 400. With `limit`
+ * Wraps a handler: resolves the viewer (AuthError → problem), no-store, QueryError → 400, UnavailableError → 503. With `limit`
  * (a per-actor limit, server/actor-limits.js) the viewer is counted as req.viewer before the handler runs.
  */
 function withViewer(auth, handler, limit = null, cacheControl = cache.htmlHeaders({ private: true })) {
@@ -416,6 +426,10 @@ function withViewer(auth, handler, limit = null, cacheControl = cache.htmlHeader
                 return await handler(req, res, viewer);
             } catch (err) {
                 if (err instanceof QueryError) return http.sendProblem(res, 400, err.code, { detail: err.message, ctx });
+                if (err instanceof UnavailableError) {
+                    res.setHeader('Retry-After', String(RETRY_AFTER_S));
+                    return http.sendProblem(res, 503, err.code, { detail: err.message, ctx });
+                }
                 return next(err);
             }
         };
@@ -478,4 +492,4 @@ function queryRouter({ config, store, engine, auth, limits, vectorStore = null, 
     return router;
 }
 
-module.exports = { queryRouter, createSearcher, withViewer, parseFilters, QueryError, canView, projection, toMatch, one, fuseRrf, rankOrder, isQuestion };
+module.exports = { queryRouter, createSearcher, withViewer, parseFilters, QueryError, UnavailableError, RETRY_AFTER_S, canView, projection, toMatch, one, fuseRrf, rankOrder, isQuestion };

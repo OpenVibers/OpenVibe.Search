@@ -15,7 +15,7 @@ const crypto = require('node:crypto');
 const { http } = require('openvibe-contracts');
 const { twinUrl } = require('openvibe-shared/agent-layer');
 const { AuthError } = require('./auth');
-const { QueryError } = require('./api/query');
+const { QueryError, UnavailableError, RETRY_AFTER_S } = require('./api/query');
 const { withViewer } = require('./api/query');
 const { SEARCH_LIMITS } = require('./api/fabric');
 const { RESULT_VISIBILITY } = require('./fabric');
@@ -269,15 +269,17 @@ function agentSearch({ fabric, auth, limits, log = console }) {
         try { answer = await fabric.query(body, viewer, { noEmbed: methodHead }); }
         catch (err) {
             if (err instanceof QueryError) return send(400, `# Search request refused\n\n${String(err.message || 'The query is not valid.').replace(/[<>]/g, '')}\n`);
+            // No scope answered: the per-scope notes (which search is unavailable), with 503.
+            if (err instanceof UnavailableError && err.answer) return send(503, markdown(q, [], err.answer, scopes), { retryAfter: RETRY_AFTER_S });
             log.warn(`[agent-search] fabric failed: ${err && err.message}`);
-            return send(503, '# Search is unavailable\n\nAsk again in half a minute.\n', { retryAfter: 30 });
+            return send(503, '# Search is unavailable\n\nAsk again in half a minute.\n', { retryAfter: RETRY_AFTER_S });
         }
         const items = (answer.results || []).slice(0, limit);
         const { states } = scopeStates(answer, scopes, items);
         const unavailable = items.length === 0 && states.some(s => s.kind === 'unavailable')
             && states.every(s => s.kind !== 'searched' && s.kind !== 'partial');
         const text = markdown(q, items, answer, scopes);
-        return send(unavailable ? 503 : 200, text, { retryAfter: unavailable ? 30 : null });
+        return send(unavailable ? 503 : 200, text, { retryAfter: unavailable ? RETRY_AFTER_S : null });
     }, limits('search.fabric', SEARCH_LIMITS), 'no-store');
     return (req, res, next) => {
         if (!['GET', 'HEAD', 'QUERY'].includes(req.method)) return next();
