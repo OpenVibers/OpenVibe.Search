@@ -93,7 +93,9 @@ function decodeCursor(s, hash) {
     if (c.k === 'f' && Number.isInteger(c.o) && c.o >= 0) return { offset: c.o, rid: c.i, now: Number.isFinite(c.n) ? c.n : null };
     // A keyword page cursor carries the whole sort key: rank, importance, recency, rid.
     if (c.k === 'r' && typeof c.r === 'number' && typeof c.m === 'number' && typeof c.s === 'string') {
-        return { rank: c.r, importance: c.m, recency: c.s, rid: c.i, now: Number.isFinite(c.n) ? c.n : null };
+        // p: a hybrid answer's tail (the keyword matches past the fused top 100), and the keyword position it starts at.
+        const tail = Number.isInteger(c.p) && c.p > 0 ? { tail: c.p } : {};
+        return { rank: c.r, importance: c.m, recency: c.s, rid: c.i, now: Number.isFinite(c.n) ? c.n : null, ...tail };
     }
     if (c.k === 't' && typeof c.t === 'string') return { sort_at: c.t, rid: c.i };
     throw new QueryError('search.bad_cursor', 'cursor is malformed');
@@ -216,7 +218,9 @@ async function rankOrder(fused, { match, store }) {
  * are not available, AI fails or the query is too short, the answer is exactly today's keyword page and
  * `explain` says which reason applied. Keyword paging keeps its rank/importance/recency/rid cursor; a hybrid page carries
  * an offset into the fused list. `ranks` on each hit are 1-based positions in the two lists (null when
- * the hit is absent from one).
+ * the hit is absent from one). When more than 100 documents match the words, the fused list is not the whole
+ * answer: its last page's cursor continues with the keyword matches past the 100th, in keyword order, so no match
+ * is lost behind the cap and `next_cursor` is null only when nothing more matches.
  */
 function createSearcher({ config, store, engine, vectorStore = null, embeddings = null, now: clock = () => Date.now() }) {
     const queryEmbeddings = embeddings ? createQueryEmbeddingCache({ client: embeddings, now: clock }) : null;
@@ -252,23 +256,31 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
         return { ranking: 'hybrid', vector: embedded.vector };
     }
 
-    /** The two top-100 lists and their RRF order; snippets come from the keyword side. */
+    /** The vector top 100 near enough to mean something (config.query.vectorMaxDistance): a query with no near
+     * document and no keyword hit answers nothing rather than its nearest strangers. */
+    async function nearHits({ filters, viewer, vector }) {
+        const vectorHits = await vectorStore.nearest({ vector, filters, viewer, limit: HYBRID_CANDIDATES });
+        const floor = config.query.vectorMaxDistance;
+        return vectorHits.filter((h) => !(Number(h.distance) > floor));
+    }
+
+    /** The two top-100 lists and their RRF order; snippets come from the keyword side. `keywordNext` is the keyword
+     * sort key after its 100th hit when more documents match: the fused list is then not the whole answer. */
     async function hybridCandidates({ match, filters, viewer, now, vector }) {
-        const [keyword, vectorHits] = await Promise.all([
+        const [keyword, near] = await Promise.all([
             engine.search({ match, filters, viewer, limit: HYBRID_CANDIDATES, now }),
-            vectorStore.nearest({ vector, filters, viewer, limit: HYBRID_CANDIDATES }),
+            nearHits({ filters, viewer, vector }),
         ]);
         const snips = new Map(keyword.hits.map((h) => [h.rid, h.snip]));
-        // A vector hit counts only when it is near enough to mean something (config.query.vectorMaxDistance); a query
-        // with no near document and no keyword hit answers nothing rather than its nearest strangers.
-        const floor = config.query.vectorMaxDistance;
-        const near = vectorHits.filter((h) => !(Number(h.distance) > floor));
         const fused = fuseRrf(keyword.hits, near);
         // Hydrate at most 100 + 100 candidates once for this pass, including Deals. A missing
         // row is a known miss (null), not an invitation to query it again during ranking.
         const rows = await store.byRids(fused.map((h) => h.rid));
-        return fused.map((h) => ({ ...h, snip: snips.get(h.rid), found: rows.get(h.rid) || null }));
+        return { fused: fused.map((h) => ({ ...h, snip: snips.get(h.rid), found: rows.get(h.rid) || null })), keywordNext: keyword.next };
     }
+
+    /** A keyword cursor for the matches past a sort key; `p` is the keyword position of the next hit. */
+    const keywordCursor = (k, { refNow, hash, x, p }) => encodeCursor({ k: 'r', r: k.rank, m: k.importance, s: k.recency, i: k.rid, n: refNow, h: hash, ...(p ? { p } : {}), ...x });
 
     /** One page for a word query (every word, or any with relaxed): hybrid when vectors are there, keyword else. */
     async function matchedPage({ match, hash, after, state, filters, viewer, limit, now, relaxed }) {
@@ -278,10 +290,31 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
         let explain;
         let refNow = now;
         const x = relaxed ? { x: 1 } : {};
-        if (state.ranking === 'hybrid') {
+        if (state.ranking === 'hybrid' && after && after.tail) {
+            // A hybrid answer's tail: the fused list holds only each side's top 100, so the keyword matches past the
+            // 100th follow in keyword order. One the vector side already placed in the fused list is not shown twice.
+            refNow = after.now != null ? after.now : now;
+            const [page, near] = await Promise.all([
+                engine.search({ match, filters, viewer, limit, after, now: refNow }),
+                nearHits({ filters, viewer, vector: state.vector }),
+            ]);
+            const shown = new Set(near.map((h) => h.rid));
+            const foundPage = await store.byRids(page.hits.map((h) => h.rid));
+            for (const [i, h] of page.hits.entries()) {
+                const found = foundPage.get(h.rid);
+                if (shown.has(h.rid) || !found || !canView(viewer, found.row, found.doc)) continue;
+                const key = dedupeKey(found.doc);
+                if (seen.has(key)) continue;
+                seen.add(key);
+                results.push(projection(found.doc, found.row, h.snip, { keyword: after.tail + i, vector: null }));
+            }
+            next = page.next ? keywordCursor(page.next, { refNow, hash, x, p: after.tail + page.hits.length }) : null;
+            explain = { ranking: 'hybrid' };
+        } else if (state.ranking === 'hybrid') {
             if (after && after.offset === undefined) throw new QueryError('search.bad_cursor', 'cursor does not belong to this query');
             if (after && after.now != null) refNow = after.now;
-            let fused = await hybridCandidates({ match, filters, viewer, now: refNow, vector: state.vector });
+            const candidates = await hybridCandidates({ match, filters, viewer, now: refNow, vector: state.vector });
+            let fused = candidates.fused;
             // A plain query's tiers: site first, then title > summary > body, thin VODs last within a tier.
             fused = await rankOrder(fused, { match, store });
             // Deals: the product the person asked for (its title or category) beats a description-only match.
@@ -301,6 +334,8 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
                 results.push(projection(found.doc, found.row, f.snip, f.ranks));
             }
             if (consumed < fused.length) next = encodeCursor({ k: 'f', o: consumed, i: lastRid, n: refNow, h: hash, ...x });
+            // The fused list is done but more documents match: the next page is its tail, not the end of the answer.
+            else if (candidates.keywordNext) next = keywordCursor(candidates.keywordNext, { refNow, hash, x, p: HYBRID_CANDIDATES + 1 });
             explain = { ranking: 'hybrid' };
         } else {
             if (after && after.rank === undefined) throw new QueryError('search.bad_cursor', 'cursor does not belong to this query');
@@ -318,7 +353,7 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
                 seen.add(key);
                 results.push(projection(found.doc, found.row, h.snip, { keyword: position, vector: null }));
             }
-            next = page.next ? encodeCursor({ k: 'r', r: page.next.rank, m: page.next.importance, s: page.next.recency, i: page.next.rid, n: refNow, h: hash, ...x }) : null;
+            next = page.next ? keywordCursor(page.next, { refNow, hash, x }) : null;
             explain = { ranking: 'keyword', reason: state.reason };
         }
         return { results, next, explain };

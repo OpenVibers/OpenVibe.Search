@@ -411,4 +411,37 @@ t('hybrid Deals loads one batch per pass, handles missing rows and rechecks visi
     }
 });
 
+// A hybrid answer must not end at the keyword side's top 100: the 101st match is still a match.
+t('hybrid: paging continues past the 100 keyword candidates, without repeating a vector hit', async () => {
+    const vectors = new FakeVectors();
+    const svc = await boot({ vectorStore: vectors, embeddingClient: fakeEmbeddings() });
+    try {
+        for (let i = 0; i < 103; i++) await svc.store.apply(doc({ id: `kite-${String(i).padStart(3, '0')}`, title: `Kite ${i}`, body: 'kite' }));
+        const rid = await ridMap(svc.db);
+        // The vector side likes a match that is past the keyword top 100: it is shown once, in the fused head.
+        const ids = Object.keys(rid).sort((a, b) => rid[a] - rid[b]);
+        vectors.hits = [{ rid: rid[ids[102]], distance: 0.1 }];
+
+        const seen = [];
+        let cursor = null;
+        let pages = 0;
+        do {
+            const r = await request(svc.base, 'GET', `/api/v1/search?q=kite&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.body.explain, { ranking: 'hybrid' });
+            seen.push(...r.body.results);
+            cursor = r.body.next_cursor;
+            assert.ok(++pages < 10, 'paging ends');
+        } while (cursor);
+        const found = seen.map((x) => x.id);
+        assert.strictEqual(new Set(found).size, found.length, 'no match is shown twice');
+        assert.strictEqual(found.length, 103, 'every match is reachable, not only the fused top 100');
+        const tail = seen.filter((x) => x.ranks.keyword > 100);
+        assert.ok(tail.length >= 1 && tail.every((x) => x.ranks.vector === null), 'the tail carries its keyword positions');
+        assert.strictEqual(seen.find((x) => x.id === ids[102]).ranks.vector, 1);
+    } finally {
+        await svc.stop();
+    }
+});
+
 t.run();

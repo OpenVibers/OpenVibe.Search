@@ -137,7 +137,9 @@ relevance still decides, and between comparably relevant documents the newer one
 `W = 0` turns it off. Suggestions use the same score; browsing without `q` stays newest first. A
 cursor carries its first page's clock, so later pages rank on the same scores. The hybrid path fuses the
 keyword and vector top 100 by RRF and then applies the same tiers to the fused list
-(`test/freshness.test.js`, `test/ranking.test.js`).
+(`test/freshness.test.js`, `test/ranking.test.js`). When more than 100 documents match, the fused
+list's last page does not end the answer: its cursor continues with the keyword matches past the
+100th, in keyword order, skipping any the vector side already showed (`test/hybrid.test.js`).
 
 ### Saved searches
 
