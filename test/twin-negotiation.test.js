@@ -201,6 +201,69 @@ t('a twin says why it has no page: 400 for a refused search, 503 to ask again, 4
     assert.strictEqual((await get('/index.md?q=kestrel')).status, 200, 'the store is back');
 });
 
+// The states a results page can be asked in: by the page, by address, by selector (repeated too), by Accept; GET and HEAD.
+const everyAsk = (x) => [[`/?${x}`, { accept: 'text/html' }], ...spellings(x)];
+
+t('a cursor alone is a results request: a refused one is a 400 search.bad_cursor, in every spelling and state', async () => {
+    for (const x of ['cursor=not-a-cursor', 'cursor[]=not-a-cursor', 'cursor%5B%5D=not-a-cursor', 'cursor=not-a-cursor&cursor=x', 'cursor[a]=b']) {
+        for (const [p, headers] of everyAsk(x)) {
+            const r = await get(p, headers);
+            assert.strictEqual(r.status, 400, `${p} (${headers.accept || 'by address'}) is refused, not the front page`);
+            if (headers.accept !== 'text/html') {
+                assert.strictEqual(r.body && r.body.code, 'search.bad_cursor', p);
+                assert.strictEqual(r.headers.get('x-robots-tag'), 'noindex, nofollow', `${p} refusal is kept out of search engines`);
+            } else {
+                assert.strictEqual(r.headers.get('x-robots-tag'), 'noindex, nofollow', p);
+            }
+            const h = await head(p, headers);
+            assert.strictEqual(h.status, 400, `HEAD ${p}`);
+        }
+    }
+});
+
+t('a valid browse cursor alone pages the browse on the page and on every twin, never the front page', async () => {
+    const api = await get('/api/v1/search?limit=5');
+    assert.ok(api.body.next_cursor, 'a browse has a next page');
+    const next = await get(`/api/v1/search?limit=5&cursor=${encodeURIComponent(api.body.next_cursor)}`);
+    const firstTitle = api.body.results[0].title;
+    const nextTitle = next.body.results[0].title;
+    assert.notStrictEqual(firstTitle, nextTitle);
+    const cursor = encodeURIComponent(api.body.next_cursor);
+    for (const x of [`cursor=${cursor}`, `cursor[]=${cursor}`, `cursor=${cursor}&cursor=x`]) {
+        for (const [p, headers] of everyAsk(x)) {
+            const r = await get(p, headers);
+            assert.strictEqual(r.status, 200, p);
+            assert.ok(r.text.includes(nextTitle), `${p} has the next rows`);
+            assert.ok(!r.text.includes(firstTitle), `${p} does not repeat the first page`);
+            assert.ok(!/Search Fabric|Recently shipped on OpenVibe\.Search/.test(r.text), `${p} is not the front page`);
+            assert.strictEqual(r.headers.get('x-robots-tag'), 'noindex, nofollow', `${p} is a results page`);
+            const h = await head(p, headers);
+            assert.strictEqual(h.status, 200, `HEAD ${p}`);
+            assert.strictEqual(h.headers.get('x-robots-tag'), 'noindex, nofollow', `HEAD ${p}`);
+        }
+    }
+});
+
+t('every result twin keeps the results noindex, nofollow; the front page and /updates twins do not carry it', async () => {
+    for (const x of ['q=kestrel', 'q[]=kestrel', 'q=kestrel&q=zzqq', 'owner=wiki', 'type[]=page', 'q=zzqqxxnothing']) {
+        for (const [p, headers] of spellings(x)) {
+            for (const method of [get, head]) {
+                const r = await method(p, headers);
+                assert.match(r.headers.get('content-type'), /^text\/markdown/, `${p} is a twin`);
+                assert.strictEqual(r.headers.get('x-robots-tag'), 'noindex, nofollow', `${method === head ? 'HEAD ' : ''}${p}`);
+            }
+        }
+    }
+    for (const [p, headers] of [['/index.md', {}], ['/', { accept: AGENT }], ['/?format=markdown', {}], ['/updates.md', {}], ['/updates', { accept: AGENT }], ['/index.md?cursor=', {}], ['/?q=%20&format=markdown', {}]]) {
+        const r = await get(p, headers);
+        assert.match(r.headers.get('content-type'), /^text\/markdown/, p);
+        assert.strictEqual(r.headers.get('x-robots-tag'), null, `${p} may be indexed`);
+    }
+    const refused = await get('/index.md?q=kestrel&cursor=not-a-cursor');
+    assert.strictEqual(refused.status, 400);
+    assert.strictEqual(refused.headers.get('x-robots-tag'), 'noindex, nofollow');
+});
+
 t('a result twin is never kept; the front page and /updates keep their cache policy and validators', async () => {
     await svc.store.apply(doc({ id: 'gone-pub', title: 'Withdrawn osprey', canonical_url: 'https://openvibe.wiki/p/osprey' }));
     for (const [p, headers] of spellings('q=osprey')) {
@@ -233,6 +296,7 @@ t('/index.md?q= searches there only with SEARCH_NAMED_RESULT_TWINS=1; until then
         assert.strictEqual(r.status, 302, p);
         assert.strictEqual(r.headers.get('location'), to, p);
         assert.strictEqual(r.headers.get('cache-control'), 'no-store', p);
+        assert.strictEqual(r.headers.get('x-robots-tag'), 'noindex, nofollow', p);
     }
     assert.strictEqual((await manual('/index.md')).status, 200, 'the front page twin is where it was');
     assert.strictEqual((await manual('/updates.md?q=kestrel')).status, 200, '/updates has no search');
@@ -249,8 +313,12 @@ t('with SEARCH_NAMED_RESULT_TWINS=1 the named twin searches at its own address',
             assert.strictEqual(r.status, 200, p);
             assert.match(r.headers.get('content-type'), /^text\/markdown/);
             assert.strictEqual(r.headers.get('cache-control'), 'no-store', p);
+            assert.strictEqual(r.headers.get('x-robots-tag'), 'noindex, nofollow', `${p} is kept out of search engines`);
             assert.ok((await r.text()).includes('Named kestrel'), `${p} carries the results`);
         }
+        const bad = await fetch(on.base + '/index.md?cursor[]=not-a-cursor', { redirect: 'manual' });
+        assert.strictEqual(bad.status, 400, 'a cursor alone is a refused search at the named twin too');
+        assert.strictEqual(bad.headers.get('x-robots-tag'), 'noindex, nofollow');
     } finally {
         await on.stop();
     }

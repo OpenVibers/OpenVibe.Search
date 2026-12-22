@@ -663,10 +663,13 @@ function searchOf(query) {
 // the next answer, and the CDN purge of a removal (server/purge.js) reaches the document's own address, not a search
 // of it. The agent layer sets its own Cache-Control for a twin (public or private, max-age=300), so every value set on
 // this response from here on becomes no-store. The front page's and /updates' twins keep theirs.
-function neverKept(res) {
+// A result twin is also kept out of search engines, as the results page is: noindex, nofollow, on the twin and on a
+// refusal (400/503) of one. The front page's and /updates' twins carry no such header.
+function resultTwin(res) {
     const set = res.setHeader.bind(res);
     res.setHeader = (name, value) => set(name, /^cache-control$/i.test(String(name)) ? 'no-store' : value);
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
 }
 
 function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network', newestPublic = null, releasedAt = null, owners = DEFAULT_EVENT_OWNERS, frontData = null, saved = null, namedResultTwins = false }) {
@@ -699,9 +702,10 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
                 u.delete('format');
                 u.append('format', 'markdown');
                 res.setHeader('Cache-Control', 'no-store');
+                res.setHeader('X-Robots-Tag', 'noindex, nofollow');
                 return res.redirect(302, `/?${u.toString()}`);
             }
-            neverKept(res);
+            resultTwin(res);
         }
         return next('router');
     });
@@ -788,7 +792,9 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
         res.setHeader('Vary', 'Accept, Cookie');
         if (!wantsHtml) return res.type('text/plain').send(TEXT_INDEX);
 
-        const { q, owner, type, cursor, searching } = searchOf(req.query);
+        // One predicate for the page, its twins and the agent layer's gate: a cursor alone is a results page too (it pages
+        // a browse, or is refused as search.bad_cursor), never the front page.
+        const { q, owner, type, cursor, results: searching } = searchOf(req.query);
         res.setHeader('Content-Security-Policy', CSP);
         res.setHeader('X-Frame-Options', 'DENY');
         res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
