@@ -385,22 +385,48 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
 
         // The fused list is done. When more documents match the words than its keyword top 100, the answer goes on with
         // them in keyword order from the 101st, on this same page while it has room, skipping every document the fused
-        // list held (by rid, and by identity when it was shown), so nothing is shown twice.
+        // list held (by rid, and by identity when it was shown) and every identity an earlier tail page showed, so
+        // nothing is shown twice.
         const skip = new Set(rids);
         let key = after && after.tail ? { rank: after.rank, importance: after.importance, recency: after.recency, rid: after.rid } : candidates.keywordNext;
         let position = after && after.tail ? after.tail : HYBRID_CANDIDATES + 1;
         let more = Boolean(key);
+        // A tail cursor: earlier pages showed part of the tail too (its matches from the 101st through this cursor). An
+        // identity one of them showed is not shown again: it was shown when a match of the tail before this cursor holds
+        // it, outside the fused list and visible, since the first such match is the one a page showed.
+        const earlierTail = after && after.tail && candidates.keywordNext ? { through: { ...key }, byKey: null, shown: new Map() } : null;
+        const shownInTail = async (id) => {
+            if (!earlierTail) return false;
+            if (earlierTail.shown.has(id)) return earlierTail.shown.get(id);
+            if (!earlierTail.byKey) {
+                earlierTail.byKey = new Map();
+                const prior = await engine.titles({ match, filters, viewer, after: candidates.keywordNext, through: earlierTail.through, now: refNow });
+                for (const r of prior) {
+                    if (skip.has(Number(r.rid))) continue;
+                    const k = dedupeKey(r);
+                    if (!earlierTail.byKey.has(k)) earlierTail.byKey.set(k, []);
+                    earlierTail.byKey.get(k).push(r.rid);
+                }
+            }
+            const twins = earlierTail.byKey.get(id);
+            const shown = Boolean(twins) && [...(await store.byRids(twins)).values()]
+                .some((f) => canView(viewer, f.row, f.doc) && dedupeKey(f.doc) === id);
+            earlierTail.shown.set(id, shown);
+            return shown;
+        };
         for (let round = 0; more && results.length < limit && round < TAIL_ROUNDS; round++) {
             // Room for the page plus every document the vector side placed, so skipping them cannot starve it.
             const page = await engine.search({ match, filters, viewer, limit: limit - results.length + skip.size, after: key, now: refNow });
             const rows = await store.byRids(page.hits.map((h) => h.rid));
-            const fresh = (h) => {
+            const fresh = async (h) => {
                 const found = rows.get(h.rid);
-                return found && !skip.has(Number(h.rid)) && canView(viewer, found.row, found.doc) && !seen.has(dedupeKey(found.doc)) ? found : null;
+                if (!found || skip.has(Number(h.rid)) || !canView(viewer, found.row, found.doc)) return null;
+                const id = dedupeKey(found.doc);
+                return seen.has(id) || await shownInTail(id) ? null : found;
             };
             more = Boolean(page.next);
             for (const h of page.hits) {
-                const found = fresh(h);
+                const found = await fresh(h);
                 if (results.length >= limit) {
                     // The page is full: a later page has something to show only if one of the rest would be shown.
                     if (found) { more = true; break; }

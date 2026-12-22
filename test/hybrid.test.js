@@ -445,7 +445,7 @@ t('hybrid: paging continues past the 100 keyword candidates, without repeating a
 });
 
 /** Every page of a query, following next_cursor; `before(n)` runs before page n (1-based). */
-async function walk(base, query, { before = async () => {} } = {}) {
+async function walk(base, query, { before = async () => {}, max = 20 } = {}) {
     const pages = [];
     let cursor = null;
     do {
@@ -454,7 +454,7 @@ async function walk(base, query, { before = async () => {} } = {}) {
         assert.strictEqual(r.status, 200, `page ${pages.length + 1}: ${r.text}`);
         pages.push(r.body);
         cursor = r.body.next_cursor;
-        assert.ok(pages.length < 20, 'paging ends');
+        assert.ok(pages.length < max, 'paging ends');
     } while (cursor);
     return pages;
 }
@@ -592,6 +592,34 @@ t('hybrid: one result identity is shown once across the fused pages and the keyw
         const titles = shown.map((x) => x.title);
         assert.strictEqual(new Set(titles).size, titles.length, `one result per identity: ${titles.join(', ')}`);
         assert.strictEqual(shown.length, 105, 'every identity once');
+    } finally {
+        await svc.stop();
+    }
+});
+
+// The review of 99d35ccd: two keyword matches by one owner whose titles differ only in spacing (the engine's SQL keeps
+// both, ranking.js dedupeKey calls them one result) at keyword ranks 101 and 123 were both shown, one tail page apart.
+t('hybrid: one result identity is shown once fused to fused, fused to tail and tail to tail, at any page size', async () => {
+    const vectors = new FakeVectors();
+    // Paged one result at a time: well over the default 120 queries a minute.
+    const svc = await boot({ env: { SEARCH_LIMITS_MINUTE: '1000', SEARCH_LIMITS_HOUR: '10000' }, vectorStore: vectors, embeddingClient: fakeEmbeddings() });
+    try {
+        // Every title three words with "kite" first, so the keyword order is the order of writing (rid).
+        const twins = { 1: 'Kite head twin', 29: 'Kite  head twin', 4: 'Kite cross twin', 109: 'Kite cross  twin', 100: 'Kite tail twin', 122: 'Kite  tail twin' };
+        for (let i = 0; i < 130; i++) await svc.store.apply(doc({ id: `kite-${String(i).padStart(3, '0')}`, title: twins[i] || `Kite card ${i}`, body: 'kite' }));
+        // Keyword ranks: a pair at 2 and 30 (both fused), one at 5 and 110 (fused and tail), one at 101 and 123 (tail).
+        const rid = await ridMap(svc.db);
+        vectors.hits = [{ rid: rid['kite-050'], distance: 0.1 }];
+        for (const limit of [1, 20]) {
+            const pages = await walk(svc.base, `q=kite&limit=${limit}`, { max: 200 });
+            assert.ok(pages.every((p) => p.explain.ranking === 'hybrid'));
+            const shown = pages.flatMap((p) => p.results);
+            const keys = shown.map((x) => `${x.owner}/${x.title.replace(/\s+/g, ' ').toLowerCase()}`);
+            assert.strictEqual(new Set(keys).size, keys.length, `limit ${limit}: one result per identity: ${keys.filter((k, i) => keys.indexOf(k) !== i).join(', ')}`);
+            assert.strictEqual(shown.length, 127, `limit ${limit}: every identity once`);
+            const ids = shown.map((x) => x.id);
+            for (const first of ['kite-001', 'kite-004', 'kite-100']) assert.ok(ids.includes(first), `limit ${limit}: the first of a pair is the one shown (${first})`);
+        }
     } finally {
         await svc.stop();
     }
