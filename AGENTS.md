@@ -25,7 +25,7 @@ search). It is the only service that stores the network's search index; it does 
 ## Owns, does not own
 
 Owns: the `documents`, `doc_acl`, `doc_facets`, `search_fts`, `idempotency_receipts`,
-`ingest_rejections`, `service_outbox`, `removals`, `cdn_purges` and `saved_searches` tables; the
+`ingest_rejections`, `service_outbox`, `removals`, `cdn_purges`, `saved_searches` and `hybrid_bindings` tables; the
 query API and its ranking/ACL filtering; the search page; deletion and visibility propagation,
 including the CDN purge of a removed public URL.
 

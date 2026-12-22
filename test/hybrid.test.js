@@ -411,4 +411,246 @@ t('hybrid Deals loads one batch per pass, handles missing rows and rechecks visi
     }
 });
 
+// A hybrid answer must not end at the keyword side's top 100: the 101st match is still a match.
+t('hybrid: paging continues past the 100 keyword candidates, without repeating a vector hit', async () => {
+    const vectors = new FakeVectors();
+    const svc = await boot({ vectorStore: vectors, embeddingClient: fakeEmbeddings() });
+    try {
+        for (let i = 0; i < 103; i++) await svc.store.apply(doc({ id: `kite-${String(i).padStart(3, '0')}`, title: `Kite ${i}`, body: 'kite' }));
+        const rid = await ridMap(svc.db);
+        // The vector side likes a match that is past the keyword top 100: it is shown once, in the fused head.
+        const ids = Object.keys(rid).sort((a, b) => rid[a] - rid[b]);
+        vectors.hits = [{ rid: rid[ids[102]], distance: 0.1 }];
+
+        const seen = [];
+        let cursor = null;
+        let pages = 0;
+        do {
+            const r = await request(svc.base, 'GET', `/api/v1/search?q=kite&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+            assert.strictEqual(r.status, 200, r.text);
+            assert.deepStrictEqual(r.body.explain, { ranking: 'hybrid' });
+            seen.push(...r.body.results);
+            cursor = r.body.next_cursor;
+            assert.ok(++pages < 10, 'paging ends');
+        } while (cursor);
+        const found = seen.map((x) => x.id);
+        assert.strictEqual(new Set(found).size, found.length, 'no match is shown twice');
+        assert.strictEqual(found.length, 103, 'every match is reachable, not only the fused top 100');
+        const tail = seen.filter((x) => x.ranks.keyword > 100);
+        assert.ok(tail.length >= 1 && tail.every((x) => x.ranks.vector === null), 'the tail carries its keyword positions');
+        assert.strictEqual(seen.find((x) => x.id === ids[102]).ranks.vector, 1);
+    } finally {
+        await svc.stop();
+    }
+});
+
+/** Every page of a query, following next_cursor; `before(n)` runs before page n (1-based). */
+async function walk(base, query, { before = async () => {}, max = 20 } = {}) {
+    const pages = [];
+    let cursor = null;
+    do {
+        await before(pages.length + 1);
+        const r = await request(base, 'GET', `/api/v1/search?${query}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+        assert.strictEqual(r.status, 200, `page ${pages.length + 1}: ${r.text}`);
+        pages.push(r.body);
+        cursor = r.body.next_cursor;
+        assert.ok(pages.length < max, 'paging ends');
+    } while (cursor);
+    return pages;
+}
+
+/** The keyword order of a query (the vector side off), as document ids. */
+async function keywordOrder(svc, vectors, query) {
+    const was = vectors._available;
+    vectors._available = false;
+    try {
+        return (await walk(svc.base, `${query}&limit=50`)).flatMap((p) => p.results.map((x) => x.id));
+    } finally {
+        vectors._available = was;
+    }
+}
+
+const kites = async (svc, n) => {
+    for (let i = 0; i < n; i++) await svc.store.apply(doc({ id: `kite-${String(i).padStart(3, '0')}`, title: `Kite ${i}`, body: 'kite' }));
+};
+
+// The review of #511: a hybrid answer's later pages read the vector side again, so a vector list that changed between
+// two pages replayed or lost results, and the fused list's cursor was refused once the vectors failed.
+t('hybrid: later pages keep the first page\'s vector list when the vector side changes', async () => {
+    const vectors = new FakeVectors();
+    const svc = await boot({ vectorStore: vectors, embeddingClient: fakeEmbeddings() });
+    try {
+        await kites(svc, 125);
+        const order = await keywordOrder(svc, vectors, 'q=kite');
+        assert.strictEqual(order.length, 125);
+        const rid = await ridMap(svc.db);
+        // The vector side lifts the 101st to 120th keyword matches into the fused list.
+        const lifted = order.slice(100, 120).map((id, i) => ({ rid: rid[id], distance: 0.1 + i / 1000 }));
+        const other = order.slice(110, 125).reverse().map((id, i) => ({ rid: rid[id], distance: 0.1 + i / 1000 }));
+        vectors.hits = lifted;
+        // From the third page on, the vector side answers another list (new embeddings were written meanwhile).
+        const pages = await walk(svc.base, 'q=kite&limit=20', { before: async (n) => { if (n === 3) vectors.hits = other; } });
+        const found = pages.flatMap((p) => p.results.map((x) => x.id));
+        assert.strictEqual(new Set(found).size, found.length, 'no result is shown twice');
+        assert.deepStrictEqual([...found].sort(), [...order].sort(), 'every match is reachable');
+        assert.ok(pages.every((p) => p.explain.ranking === 'hybrid'));
+        // The lifted matches are shown once, in the fused list, with their vector ranks from the first page.
+        for (const [i, id] of order.slice(100, 120).entries()) {
+            assert.strictEqual(pages.flatMap((p) => p.results).find((x) => x.id === id).ranks.vector, i + 1, id);
+        }
+        // The tail carries keyword positions past the 100th.
+        const tail = pages.flatMap((p) => p.results).filter((x) => x.ranks.keyword > 100);
+        assert.deepStrictEqual(tail.map((x) => x.id), order.slice(120), 'the tail is the rest, in keyword order');
+        assert.deepStrictEqual(tail.map((x) => x.ranks.keyword), [121, 122, 123, 124, 125]);
+        assert.ok(pages.every((p) => !p.next_cursor || p.next_cursor.length <= 512), 'a cursor fits search.query@1');
+    } finally {
+        await svc.stop();
+    }
+});
+
+t('hybrid: a cursor stays valid while the vector side fails and comes back, and a keyword answer stays keyword', async () => {
+    const vectors = new FakeVectors();
+    const svc = await boot({ vectorStore: vectors, embeddingClient: fakeEmbeddings() });
+    try {
+        await kites(svc, 125);
+        const order = await keywordOrder(svc, vectors, 'q=kite');
+        const rid = await ridMap(svc.db);
+        vectors.hits = order.slice(100, 120).map((id, i) => ({ rid: rid[id], distance: 0.1 + i / 1000 }));
+        // Every even page finds the vector store down; the odd ones find it back: fused pages and tail pages both.
+        const pages = await walk(svc.base, 'q=kite&limit=20', { before: async (n) => { vectors._available = n % 2 === 1; } });
+        const found = pages.flatMap((p) => p.results.map((x) => x.id));
+        assert.ok(pages.length >= 7, 'the answer reaches its tail');
+        assert.strictEqual(new Set(found).size, found.length, 'no result is shown twice');
+        assert.deepStrictEqual([...found].sort(), [...order].sort(), 'every match is reachable');
+        assert.ok(pages.every((p) => p.explain.ranking === 'hybrid'), 'the answer stays the one it started as');
+
+        // A keyword answer (the vectors were down for its first page) keeps going as keyword when they are back.
+        const keyword = await walk(svc.base, 'q=kite&limit=50', { before: async (n) => { vectors._available = n > 1; } });
+        assert.deepStrictEqual(keyword.map((p) => p.explain), Array(3).fill({ ranking: 'keyword', reason: 'no_vectors' }));
+        assert.deepStrictEqual(keyword.flatMap((p) => p.results.map((x) => x.id)), order);
+    } finally {
+        await svc.stop();
+    }
+});
+
+t('hybrid: a bound vector list never shows a document that has left the public listed set, nor one a cursor names', async () => {
+    const vectors = new FakeVectors();
+    const svc = await boot({ vectorStore: vectors, embeddingClient: fakeEmbeddings() });
+    try {
+        await kites(svc, 3);
+        await svc.store.apply(doc({ id: 'near', title: 'Near thing', body: 'unrelated words' }));
+        const rid = await ridMap(svc.db);
+        vectors.hits = [{ rid: rid.near, distance: 0.1 }];
+        const p1 = await request(svc.base, 'GET', '/api/v1/search?q=kite&limit=2');
+        assert.deepStrictEqual(p1.body.explain, { ranking: 'hybrid' });
+        // Unpublished between the pages: the bound list keeps its place, the page does not show it.
+        await svc.store.apply(doc({ id: 'near', revision: 2, title: 'Near thing', body: 'unrelated words', indexability: { decision: 'noindex', reasons: ['owner_decision'] } }));
+        const p2 = await request(svc.base, 'GET', `/api/v1/search?q=kite&limit=10&cursor=${encodeURIComponent(p1.body.next_cursor)}`);
+        assert.strictEqual(p2.status, 200, p2.text);
+        assert.ok(!p2.body.results.some((x) => x.id === 'near'), 'not public listed any more');
+        assert.strictEqual(p2.body.results.length + p1.body.results.length, 3);
+
+        // The stored list is kept a day (server/fabric/bindings.js); after that a cursor goes on only while the vector
+        // side still answers the very same list.
+        const stored = await svc.db.prepare('SELECT token FROM hybrid_bindings').all();
+        assert.strictEqual(stored.length, 1, 'the first page bound its vector list');
+        await svc.db.prepare('DELETE FROM hybrid_bindings').run();
+        const again = await request(svc.base, 'GET', `/api/v1/search?q=kite&limit=10&cursor=${encodeURIComponent(p1.body.next_cursor)}`);
+        assert.strictEqual(again.status, 200, again.text);
+        vectors.hits = [];
+        const changed = await request(svc.base, 'GET', `/api/v1/search?q=kite&limit=10&cursor=${encodeURIComponent(p1.body.next_cursor)}`);
+        assert.strictEqual(changed.status, 400, 'a list that is gone and changed cannot be replayed');
+        vectors.hits = [{ rid: rid.near, distance: 0.1 }];
+
+        // A cursor whose token names no stored list for this query is refused, never read as a list of its own.
+        const c = JSON.parse(Buffer.from(p1.body.next_cursor, 'base64url').toString('utf8'));
+        const forged = Buffer.from(JSON.stringify({ ...c, b: 'A'.repeat(22) })).toString('base64url');
+        const r = await request(svc.base, 'GET', `/api/v1/search?q=kite&limit=10&cursor=${forged}`);
+        assert.strictEqual(r.status, 400, r.text);
+        assert.strictEqual(r.body.code, 'search.bad_cursor');
+    } finally {
+        await svc.stop();
+    }
+});
+
+t('hybrid: one result identity is shown once across the fused pages and the keyword tail', async () => {
+    const vectors = new FakeVectors();
+    const svc = await boot({ vectorStore: vectors, embeddingClient: fakeEmbeddings() });
+    try {
+        for (let i = 0; i < 105; i++) await svc.store.apply(doc({ id: `note-${String(i).padStart(3, '0')}`, title: `Note ${i}`, body: 'kite' }));
+        const order = await keywordOrder(svc, vectors, 'q=kite');
+        const titleOf = Object.fromEntries((await svc.db.prepare('SELECT id, title FROM documents').all()).map((r) => [r.id, r.title]));
+        // Two documents the vector side likes that do not hold the word, each titled like a keyword match by the same
+        // owner (ranking.js dedupeKey): one like an early keyword match, one like a match past the 100th.
+        await svc.store.apply(doc({ id: 'twin-early', title: titleOf[order[3]], body: 'nothing here' }));
+        await svc.store.apply(doc({ id: 'twin-tail', title: titleOf[order[102]], body: 'nothing here' }));
+        const rid = await ridMap(svc.db);
+        vectors.hits = [{ rid: rid['twin-early'], distance: 0.1 }, { rid: rid['twin-tail'], distance: 0.11 }];
+
+        const pages = await walk(svc.base, 'q=kite&limit=20');
+        const shown = pages.flatMap((p) => p.results);
+        const titles = shown.map((x) => x.title);
+        assert.strictEqual(new Set(titles).size, titles.length, `one result per identity: ${titles.join(', ')}`);
+        assert.strictEqual(shown.length, 105, 'every identity once');
+    } finally {
+        await svc.stop();
+    }
+});
+
+// The review of 99d35ccd: two keyword matches by one owner whose titles differ only in spacing (the engine's SQL keeps
+// both, ranking.js dedupeKey calls them one result) at keyword ranks 101 and 123 were both shown, one tail page apart.
+t('hybrid: one result identity is shown once fused to fused, fused to tail and tail to tail, at any page size', async () => {
+    const vectors = new FakeVectors();
+    // Paged one result at a time: well over the default 120 queries a minute.
+    const svc = await boot({ env: { SEARCH_LIMITS_MINUTE: '1000', SEARCH_LIMITS_HOUR: '10000' }, vectorStore: vectors, embeddingClient: fakeEmbeddings() });
+    try {
+        // Every title three words with "kite" first, so the keyword order is the order of writing (rid).
+        const twins = { 1: 'Kite head twin', 29: 'Kite  head twin', 4: 'Kite cross twin', 109: 'Kite cross  twin', 100: 'Kite tail twin', 122: 'Kite  tail twin' };
+        for (let i = 0; i < 130; i++) await svc.store.apply(doc({ id: `kite-${String(i).padStart(3, '0')}`, title: twins[i] || `Kite card ${i}`, body: 'kite' }));
+        // Keyword ranks: a pair at 2 and 30 (both fused), one at 5 and 110 (fused and tail), one at 101 and 123 (tail).
+        const rid = await ridMap(svc.db);
+        vectors.hits = [{ rid: rid['kite-050'], distance: 0.1 }];
+        for (const limit of [1, 20]) {
+            const pages = await walk(svc.base, `q=kite&limit=${limit}`, { max: 200 });
+            assert.ok(pages.every((p) => p.explain.ranking === 'hybrid'));
+            const shown = pages.flatMap((p) => p.results);
+            const keys = shown.map((x) => `${x.owner}/${x.title.replace(/\s+/g, ' ').toLowerCase()}`);
+            assert.strictEqual(new Set(keys).size, keys.length, `limit ${limit}: one result per identity: ${keys.filter((k, i) => keys.indexOf(k) !== i).join(', ')}`);
+            assert.strictEqual(shown.length, 127, `limit ${limit}: every identity once`);
+            const ids = shown.map((x) => x.id);
+            for (const first of ['kite-001', 'kite-004', 'kite-100']) assert.ok(ids.includes(first), `limit ${limit}: the first of a pair is the one shown (${first})`);
+        }
+    } finally {
+        await svc.stop();
+    }
+});
+
+t('hybrid page: never "No more results" while matches remain behind the next link', async () => {
+    const vectors = new FakeVectors();
+    const svc = await boot({ vectorStore: vectors, embeddingClient: fakeEmbeddings() });
+    try {
+        await kites(svc, 125);
+        const order = await keywordOrder(svc, vectors, 'q=kite');
+        const rid = await ridMap(svc.db);
+        // The fused list is exactly six pages of 20; the tail's first 20 keyword matches are all in it already.
+        vectors.hits = order.slice(100, 120).map((id, i) => ({ rid: rid[id], distance: 0.1 + i / 1000 }));
+        const seen = new Set();
+        let href = '/?q=kite';
+        let pages = 0;
+        while (href) {
+            const r = await request(svc.base, 'GET', href, { headers: { Accept: 'text/html' } });
+            assert.strictEqual(r.status, 200, r.text);
+            const titles = [...r.text.matchAll(/class="t"[^>]*>Kite (\d+)</g)].map((m) => m[1]);
+            const more = /<a class="more" href="(\/\?[^"]+)">/.exec(r.text);
+            if (/No more results\./.test(r.text)) assert.ok(!more, `page ${pages + 1} says the end and links more`);
+            for (const x of titles) seen.add(x);
+            href = more ? more[1].replace(/&amp;/g, '&') : null;
+            assert.ok(++pages < 20, 'paging ends');
+        }
+        assert.strictEqual(seen.size, 125, 'every match is shown on the page');
+    } finally {
+        await svc.stop();
+    }
+});
+
 t.run();

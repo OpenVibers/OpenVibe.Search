@@ -266,6 +266,32 @@ function createEngine(db, { freshness = { weight: 1, halfLifeDays: 30 } } = {}) 
         return out;
     }
 
+    /** The keyset condition "sorts after `k`" ({ rank, importance, recency, rid }) on the matched set, as `prefix_*` params. */
+    function sortsAfter(k, prefix, params) {
+        params[`${prefix}_rank`] = k.rank;
+        params[`${prefix}_importance`] = k.importance;
+        params[`${prefix}_recency`] = k.recency;
+        params[`${prefix}_rid`] = k.rid;
+        return `(rank > @${prefix}_rank::float8
+                OR (rank = @${prefix}_rank::float8 AND importance < @${prefix}_importance::float8)
+                OR (rank = @${prefix}_rank::float8 AND importance = @${prefix}_importance::float8 AND recency < @${prefix}_recency::text)
+                OR (rank = @${prefix}_rank::float8 AND importance = @${prefix}_importance::float8 AND recency = @${prefix}_recency::text AND rid > @${prefix}_rid::bigint))`;
+    }
+
+    /**
+     * The owner and title of every match that sorts after `after` and not after `through` (both keyset cursors, as
+     * search() takes them), for the same viewer, filters and clock. A hybrid answer's keyword tail reads the part of
+     * itself earlier pages showed (server/api/query.js), so a later page does not show one result identity again.
+     */
+    async function titles({ match, filters = {}, viewer, after, through, now = Date.now() }) {
+        const params = {};
+        const set = matchedSet({ match, filters, viewer, now }, params);
+        const rows = await db.prepare(`SELECT x.rid, d.owner, f.title
+            FROM (SELECT rid FROM (${set}) m WHERE ${sortsAfter(after, 'a', params)} AND NOT ${sortsAfter(through, 't', params)}) x
+            JOIN documents d ON d.rid = x.rid JOIN search_fts f ON f.rid = x.rid`).all(params);
+        return rows.map((r) => ({ rid: Number(r.rid), owner: r.owner, title: r.title }));
+    }
+
     /**
      * Ranked full-text search. after = { rank, importance, recency, rid } keyset cursor. The snippet is
      * computed for the page's rows only: the summary and body when they match, else the title.
@@ -273,16 +299,7 @@ function createEngine(db, { freshness = { weight: 1, halfLifeDays: 30 } } = {}) 
     async function search({ match, filters = {}, viewer, limit, after, now = Date.now() }) {
         const params = { limit: limit + 1 };
         let sql = `SELECT rid, rank, importance, recency FROM (${matchedSet({ match, filters, viewer, now }, params)}) m`;
-        if (after) {
-            sql += ` WHERE (rank > @c_rank::float8
-                OR (rank = @c_rank::float8 AND importance < @c_importance::float8)
-                OR (rank = @c_rank::float8 AND importance = @c_importance::float8 AND recency < @c_recency::text)
-                OR (rank = @c_rank::float8 AND importance = @c_importance::float8 AND recency = @c_recency::text AND rid > @c_rid::bigint))`;
-            params.c_rank = after.rank;
-            params.c_importance = after.importance;
-            params.c_recency = after.recency;
-            params.c_rid = after.rid;
-        }
+        if (after) sql += ` WHERE ${sortsAfter(after, 'c', params)}`;
         sql += ' ORDER BY rank, importance DESC, recency DESC, rid LIMIT @limit';
         const page = `SELECT p.rid, p.rank, p.importance, p.recency,
                 CASE WHEN to_tsvector('${CONFIG}', f.summary || ' ' || f.body) @@ to_tsquery('${CONFIG}', @match)
@@ -338,6 +355,23 @@ function createEngine(db, { freshness = { weight: 1, halfLifeDays: 30 } } = {}) 
             ORDER BY rank, importance DESC, recency DESC, rid LIMIT @limit`).all(params);
     }
 
+    /**
+     * Which of these rids the vector side may name: public listed, not deleted and inside the filters, the same rule
+     * as the vector store's nearest (server/fabric/vector-store.js). A hybrid answer's later pages rebuild its fused
+     * list from the first page's vector list (server/fabric/bindings.js); this keeps that list from showing a document
+     * that has since left the public listed set.
+     */
+    async function listed({ rids, filters = {} }) {
+        const out = new Set();
+        if (!rids.length) return out;
+        const params = { l_rids: rids.map(Number) };
+        const where = filterClause(filters, params);
+        const rows = await db.prepare(`SELECT d.rid AS rid FROM documents d
+            WHERE d.rid = ANY(@l_rids::bigint[]) AND d.deleted = 0 AND d.exposure = ${EXPOSURE.public_listed}${where}`).all(params);
+        for (const r of rows) out.add(Number(r.rid));
+        return out;
+    }
+
     async function counts() {
         const rows = await db.prepare('SELECT audience, COUNT(*)::int AS n FROM search_fts GROUP BY audience').all();
         const of = (a) => (rows.find((r) => Number(r.audience) === a) || { n: 0 }).n;
@@ -367,7 +401,7 @@ function createEngine(db, { freshness = { weight: 1, halfLifeDays: 30 } } = {}) 
         return { rebuilt };
     }
 
-    return { name: 'postgresql-fts', put, remove, search, browse, facetCounts, suggest, counts, reconcile, freshness, wordWeights };
+    return { name: 'postgresql-fts', put, remove, search, titles, browse, facetCounts, suggest, listed, counts, reconcile, freshness, wordWeights };
 }
 
 // ── Relaxed queries: how much a word says ────────────────────
