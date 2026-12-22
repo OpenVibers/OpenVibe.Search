@@ -30,6 +30,11 @@ const V2 = {
     deep: { depth: 'standard', maxUsd: 0.012, timeoutMs: 45000 },
 };
 const DAY_MS = 24 * 60 * 60 * 1000;
+// The AI research schema accepts up to 20 sources, but its first-tier provider windows are smaller.
+const LEGACY_PROVIDER_CAPS = { deepseek: 8, wikipedia: 5 };
+const LEGACY_QUERY_LIMIT = 200;
+const LEGACY_DEEPSEEK_QUERY_LIMIT = 128;
+const SCOPED_INCOMPLETE = 'site-filtered results are incomplete';
 
 const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', '#39': '\'', '#x27': '\'', apos: '\'' };
 
@@ -41,6 +46,27 @@ function plainText(value, max = 600) {
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, max);
+}
+
+function normalizeSite(value) {
+    return String(value || '').trim().toLowerCase().replace(/^www\./, '');
+}
+function validSite(value) {
+    if (typeof value !== 'string') return false;
+    const host = value.trim().toLowerCase();
+    return host.length <= 253 && Boolean(normalizeSite(host))
+        && host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label));
+}
+
+function clipQuery(value, limit) {
+    const clipped = value.slice(0, limit);
+    return clipped.replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+}
+
+function hostMatches(host, site) {
+    const h = normalizeSite(host);
+    const domain = normalizeSite(site);
+    return Boolean(h && domain) && (h === domain || h.endsWith('.' + domain));
 }
 
 /** A URL's host, lowercased, or null when it does not parse. */
@@ -82,7 +108,7 @@ function createWebProviders({ config, fetchImpl = globalThis.fetch, now = () => 
     }
 
     /** One AI research call: { results, ok, ms, cost_usd, error }. */
-    async function research(q, { providers = [], limit = 20, signal = null } = {}) {
+    async function research(q, { providers = [], limit = 20, site = null, signal = null } = {}) {
         const started = now();
         const ms = () => Math.max(0, Math.round(now() - started));
         const fail = (error) => ({ results: [], ok: false, ms: ms(), cost_usd: 0, error });
@@ -91,23 +117,45 @@ function createWebProviders({ config, fetchImpl = globalThis.fetch, now = () => 
         if (!availability.configured) return fail(availability.reason);
         if (!Array.isArray(providers) || !providers.length) return fail('no providers asked for');
 
+        const siteHost = normalizeSite(site);
+        if (site != null && !validSite(site)) return { ...fail('invalid site filter'), incomplete: true };
+        const terms = String(q).replace(/\s+/g, ' ').trim();
+        const asksDeepseek = providers.includes('deepseek');
+        const wikiLanguage = !siteHost || siteHost === 'wikipedia.org' ? 'en' : /^([a-z]{2,3})\.wikipedia\.org$/.exec(siteHost)?.[1];
+        const eligible = providers.filter(name => name !== 'wikipedia' || wikiLanguage);
+        // Wikipedia's lookup is already scoped to its own language host; sending a site: term to MediaWiki would
+        // search those characters. There is no eligible legacy Wikipedia lookup for a different site.
+        if (!eligible.length) return { ...fail('Wikipedia is outside the site filter'), skipped: 'Wikipedia is outside the site filter' };
+
+        // The DeepSeek adapter inside AI clips the entire query to 128 UTF-16 units. Keep the domain inside that
+        // actual boundary, not just at the legacy endpoint's 200-unit boundary; never send a bare unscoped retry.
+        const prefix = siteHost && asksDeepseek ? `site:${siteHost} ` : '';
+        const budget = (prefix ? LEGACY_DEEPSEEK_QUERY_LIMIT : LEGACY_QUERY_LIMIT) - prefix.length;
+        if (prefix && budget < 1) return { ...fail('site filter does not fit the legacy provider query'), skipped: SCOPED_INCOMPLETE };
+        const sentTerms = clipQuery(terms, budget);
+        if (prefix && !sentTerms) return { ...fail('search terms do not fit with the site filter'), skipped: SCOPED_INCOMPLETE };
+        const maxSources = Math.min(Math.max(1, Number(limit) || 20), 20);
         const body = {
-            query: String(q).slice(0, 200),
-            providers,
+            query: prefix + sentTerms,
+            providers: eligible,
+            ...(siteHost && wikiLanguage && eligible.includes('wikipedia') ? { lang: wikiLanguage } : {}),
             images: false,
-            max_sources: Math.min(Math.max(1, Number(limit) || 20), 20),
+            max_sources: maxSources,
             content_chars: 500,
         };
 
         try {
             const token = await tokenClient().getToken({ audience: 'openvibe.ai' });
-            const timeout = AbortSignal.timeout(TIMEOUT_MS);
-            const res = await fetchImpl(`${aiUrl}/api/v1/research?wait=15000`, {
-                method: 'POST',
-                headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-                body: JSON.stringify(body),
-                signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-            });
+            const call = (payload) => {
+                const timeout = AbortSignal.timeout(TIMEOUT_MS);
+                return fetchImpl(`${aiUrl}/api/v1/research?wait=15000`, {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+                    body: JSON.stringify(payload),
+                    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+                });
+            };
+            const res = await call(body);
             if (!res.ok) return fail(`AI answered ${res.status}`);
             let json;
             try { json = await res.json(); } catch { return fail('AI answered no JSON'); }
@@ -118,12 +166,14 @@ function createWebProviders({ config, fetchImpl = globalThis.fetch, now = () => 
             if (!output || !Array.isArray(output.sources)) return fail('AI run has no sources');
 
             const mapped = [];
+            let outsideSite = false;
             for (const source of output.sources) {
                 if (!source || !source.url) continue;
                 const url = String(source.url).slice(0, 2048);
                 const site = hostOf(url);
                 if (!site) continue;
-                const provider = source.provider || (source.provenance && source.provenance.provider) || providers[0] || null;
+                if (siteHost && !hostMatches(site, siteHost)) { outsideSite = true; continue; }
+                const provider = source.provider || (source.provenance && source.provenance.provider) || eligible[0] || null;
                 const published = source.published_at || source.publishedAt || source.date || null;
                 mapped.push({
                     scope: 'web',
@@ -143,9 +193,18 @@ function createWebProviders({ config, fetchImpl = globalThis.fetch, now = () => 
             // 1 for the first source, falling evenly to 1/n for the last: order is the provider's rank.
             mapped.forEach((r, i) => { r.score = 1 - i / mapped.length; });
 
-            const deepseek = output.providers && output.providers.deepseek;
-            const billed = providers.includes('deepseek') && deepseek && deepseek.ok === true && Number(deepseek.count) > 0;
-            return { results: mapped, ok: true, ms: ms(), cost_usd: billed ? PRICE_USD : 0, error: null };
+            const deepseek = output.providers?.deepseek;
+            const billed = asksDeepseek && deepseek?.ok === true && Number(deepseek.count) > 0;
+            const cost_usd = billed ? PRICE_USD : 0;
+            const failed = eligible.every(name => output.providers?.[name]?.ok === false);
+            const rawCap = eligible.reduce((n, name) => n + (LEGACY_PROVIDER_CAPS[name] || 20), 0);
+            const capped = output.sources.length >= Math.min(maxSources, rawCap)
+                || eligible.some(name => Number(output.providers?.[name]?.count) >= (LEGACY_PROVIDER_CAPS[name] || 20));
+            const incomplete = Boolean(siteHost && (sentTerms !== terms || outsideSite || capped
+                || eligible.some(name => output.providers?.[name]?.ok === false)));
+            if (!mapped.length && failed) return { ...fail('provider did not answer'), cost_usd, incomplete };
+            return { results: mapped, ok: true, ms: ms(), cost_usd, error: null, incomplete };
+
         } catch (err) {
             log.warn(`[fabric] AI research: ${shortError(err)}`);
             return fail(shortError(err));
@@ -156,8 +215,8 @@ function createWebProviders({ config, fetchImpl = globalThis.fetch, now = () => 
     function v2Body(q, { depth, limit, site, freshness }) {
         const plan = V2[depth] || V2.standard;
         const body = { q: String(q).slice(0, 500), depth: plan.depth, limit: Math.min(Math.max(1, Number(limit) || 10), 20), max_cost_usd: plan.maxUsd };
-        const host = site ? String(site).toLowerCase().replace(/^www\./, '') : '';
-        if (host && /^[a-z0-9.-]+\.[a-z]{2,63}$/.test(host)) body.include_domains = [host];
+        const host = normalizeSite(site);
+        if (host && validSite(host)) body.include_domains = [host];
         if (freshness === 'day' || freshness === 'month' || freshness === 'year') body.freshness = freshness;
         else if (freshness === 'week') body.from = new Date(now() - 7 * DAY_MS).toISOString().slice(0, 10);
         return { body, plan };
@@ -192,7 +251,7 @@ function createWebProviders({ config, fetchImpl = globalThis.fetch, now = () => 
                 if (!r || !r.url) continue;
                 const url = String(r.url).slice(0, 2048);
                 const host = hostOf(url);
-                if (!host) continue;
+                if (!host || (site && !hostMatches(host, site))) continue;
                 const engines = Array.isArray(r.engines) ? r.engines.filter((e) => typeof e === 'string') : [];
                 mapped.push({
                     scope: 'web',
@@ -222,4 +281,4 @@ function createWebProviders({ config, fetchImpl = globalThis.fetch, now = () => 
     return { research, search, available, _test: { v2Body } };
 }
 
-module.exports = { createWebProviders, plainText, hostOf, PRICE_USD, V2 };
+module.exports = { createWebProviders, plainText, hostOf, normalizeSite, hostMatches, validSite, SCOPED_INCOMPLETE, PRICE_USD, V2 };
