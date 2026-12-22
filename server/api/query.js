@@ -44,6 +44,16 @@ class QueryError extends Error {
     constructor(code, detail) { super(detail); this.code = code; }
 }
 
+/**
+ * Nothing could be searched: every index read the request needed failed and no other step answered (the Search
+ * Fabric, server/fabric/index.js). Not an empty answer: the API says 503 and when to ask again. `answer` carries the
+ * route.explain rows, so a caller can still say which scope was unavailable.
+ */
+class UnavailableError extends Error {
+    constructor(detail, answer = null) { super(detail); this.code = 'search.unavailable'; this.answer = answer; }
+}
+const RETRY_AFTER_S = 30;
+
 function one(v) {
     return Array.isArray(v) ? v[0] : v;
 }
@@ -324,7 +334,7 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
         return { results, next, explain };
     }
 
-    async function run({ text = '', query = {}, filters = null, viewer, limit, cursor, facetKeys = [], now = clock(), since = null }) {
+    async function run({ text = '', query = {}, filters = null, viewer, limit, cursor, facetKeys = [], now = clock(), since = null, noEmbed = false }) {
         if (text.length > 500) throw new QueryError('search.bad_query', 'q is longer than 500 characters');
         filters = filters || parseFilters(query, config);
         if (since != null) filters = { ...filters, since: Number(since) };
@@ -358,7 +368,7 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
         // index, and a later page must still belong to the same query.
         const weighted = async (m) => (m && m.any && typeof engine.wordWeights === 'function' ? { ...m, weights: await engine.wordWeights(m) } : m);
         if (match) {
-            const state = await semanticState(trimmed);
+            const state = noEmbed ? { ranking: 'keyword', reason: 'keyword_only' } : await semanticState(trimmed);
             let page = await matchedPage({ match: relaxedCursor ? await weighted(match) : match, hash, after, state, filters, viewer, limit, now, relaxed: relaxedCursor });
             // The first page of several words that found little: every document with any of the words instead.
             if (!cursor && relaxedMatch && !relaxedCursor && page.results.length < RELAX_BELOW) {
@@ -394,11 +404,15 @@ function createSearcher({ config, store, engine, vectorStore = null, embeddings 
 }
 
 /**
- * Wraps a handler: resolves the viewer (AuthError → problem), no-store, QueryError → 400. With `limit`
+ * Wraps a handler: resolves the viewer (AuthError → problem), no-store, QueryError → 400, UnavailableError → 503. With `limit`
  * (a per-actor limit, server/actor-limits.js) the viewer is counted as req.viewer before the handler runs.
  */
-function withViewer(auth, handler, limit = null) {
+function withViewer(auth, handler, limit = null, cacheControl = cache.htmlHeaders({ private: true })) {
     return async (req, res, next) => {
+        // Never cached: a visibility change or deletion must leave results immediately, and a
+        // personalised answer must never reach a shared cache.
+        res.setHeader('Cache-Control', cacheControl);
+        res.vary('Authorization, Cookie, X-OV-Subject, X-OV-Groups, X-OV-Entitlements');
         const ctx = req.ov;
         let viewer;
         try {
@@ -407,15 +421,15 @@ function withViewer(auth, handler, limit = null) {
             if (err instanceof AuthError) return http.sendProblem(res, err.status, err.code, { detail: err.message, ctx });
             return next(err);
         }
-        // Never cached: a visibility change or deletion must leave results immediately, and a
-        // personalised answer must never reach a shared cache.
-        res.setHeader('Cache-Control', cache.htmlHeaders({ private: true }));
-        res.setHeader('Vary', 'Authorization, Cookie, X-OV-Subject, X-OV-Groups, X-OV-Entitlements');
         const run = async () => {
             try {
                 return await handler(req, res, viewer);
             } catch (err) {
                 if (err instanceof QueryError) return http.sendProblem(res, 400, err.code, { detail: err.message, ctx });
+                if (err instanceof UnavailableError) {
+                    res.setHeader('Retry-After', String(RETRY_AFTER_S));
+                    return http.sendProblem(res, 503, err.code, { detail: err.message, ctx });
+                }
                 return next(err);
             }
         };
@@ -478,4 +492,4 @@ function queryRouter({ config, store, engine, auth, limits, vectorStore = null, 
     return router;
 }
 
-module.exports = { queryRouter, createSearcher, withViewer, parseFilters, QueryError, canView, projection, toMatch, one, fuseRrf, rankOrder, isQuestion };
+module.exports = { queryRouter, createSearcher, withViewer, parseFilters, QueryError, UnavailableError, RETRY_AFTER_S, canView, projection, toMatch, one, fuseRrf, rankOrder, isQuestion };

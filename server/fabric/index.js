@@ -15,15 +15,25 @@
  * into its HTML.
  */
 const contracts = require('openvibe-contracts');
-const { QueryError } = require('../api/query');
+const { QueryError, UnavailableError } = require('../api/query');
 const { cacheKey } = require('./cache');
-const { hostOf, plainText, PRICE_USD, V2 } = require('./web');
+const { hostOf, hostMatches, normalizeSite, validSite, SCOPED_INCOMPLETE, plainText, PRICE_USD, V2 } = require('./web');
 
 const DEFAULT_SCOPES = ['network'];
 const MAX_RESULTS = 100;
 const MAX_EXPLAIN = 20;
 const MAX_CITATIONS = 20;
 const FRESHNESS_MS = { day: 86400000, week: 7 * 86400000, month: 30 * 86400000, year: 365 * 86400000 };
+// In-process document visibility for the Search host's Markdown facade. A symbol property is ignored by JSON and
+// the search.fabric-result@1 validator; it never leaves the process.
+const RESULT_VISIBILITY = Symbol.for('openvibe.search.resultVisibility');
+function withVisibility(result, visibility) {
+    if (!result) return result;
+    Object.defineProperty(result, RESULT_VISIBILITY, {
+        value: visibility == null ? null : String(visibility), enumerable: false, configurable: true,
+    });
+    return result;
+}
 
 /**
  * Does the pinned search.fabric-result@1 already allow the semantic-ranking additions? The fields are
@@ -90,12 +100,6 @@ function urlKey(url) {
     }
 }
 
-function hostMatches(host, site) {
-    const h = String(host || '').toLowerCase();
-    const s = String(site || '').toLowerCase();
-    return Boolean(h && s) && (h === s || h.endsWith(`.${s}`));
-}
-
 function isFresh(publishedAt, freshness, at) {
     const window = FRESHNESS_MS[freshness];
     if (!window || !publishedAt) return true;
@@ -150,20 +154,20 @@ function documentResult(doc, scope) {
         score: null,
     };
     if (FABRIC_RANK_FIELDS.resultRanks && doc.ranks) out.ranks = doc.ranks;
-    return out;
+    return withVisibility(out, doc.visibility || null);
 }
 
 /** An open-index document as a web page: it is in Search's index, but it cites like any web source. */
 function openIndexResult(doc, at) {
     const r = documentResult(doc, 'web');
     if (!r) return null;
-    return {
+    return withVisibility({
         ...r,
         kind: 'page',
         retrieved_at: new Date(at).toISOString(),
         provider: 'open_index',
         owner: null, type: null, id: null,
-    };
+    }, doc.visibility || null);
 }
 
 /** Cache TTLs by freshness: a day's news is stale in an hour, the week's in six, the rest in a day. */
@@ -214,13 +218,14 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         if (requested.owner) filters.owner = requested.owner;
         if (requested.type) filters.type = requested.type;
         if (requested.lang) filters.language = requested.lang;
+        if (requested.site) filters.site = normalizeSite(requested.site);
         return filters;
     }
 
-    function runNetwork({ q, viewer, limit, cursor, requested }) {
+    function runNetwork({ q, viewer, limit, cursor, requested, noEmbed = false }) {
         return (async () => {
             const started = now();
-            const page = await searcher.run({ text: q, filters: networkFilters(requested), viewer, limit, cursor });
+            const page = await searcher.run({ text: q, filters: networkFilters(requested), viewer, limit, cursor, noEmbed });
             const results = [];
             for (const doc of page.results || []) {
                 const r = documentResult(doc, 'network');
@@ -235,7 +240,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         })();
     }
 
-    function runMine({ q, viewer, limit, cursor, requested }) {
+    function runMine({ q, viewer, limit, cursor, requested, noEmbed = false }) {
         return (async () => {
             if (!viewer.subject) {
                 return {
@@ -244,7 +249,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
                 };
             }
             const started = now();
-            const page = await searcher.run({ text: q, filters: networkFilters(requested), viewer, limit, cursor });
+            const page = await searcher.run({ text: q, filters: { ...networkFilters(requested), mineOnly: true }, viewer, limit, cursor, noEmbed });
             const results = [];
             for (const doc of page.results || []) {
                 // The scope is the caller's own private material; public hits are the network scope's.
@@ -261,7 +266,7 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         })();
     }
 
-    function runVertical({ scope, q, viewer, limit }) {
+    function runVertical({ scope, q, viewer, limit, requested = {}, noEmbed = false }) {
         const matchers = VERTICALS[scope];
         if (!matchers || !matchers.length) {
             return Promise.resolve({
@@ -271,9 +276,11 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         }
         return (async () => {
             const started = now();
-            const pages = await Promise.all(matchers.map((m) => searcher.run({
-                text: q, filters: { facets: [], ...m }, viewer, limit,
+            const site = requested.site ? { site: normalizeSite(requested.site) } : {};
+            const settled = await Promise.allSettled(matchers.map(async (m) => searcher.run({
+                text: q, filters: { facets: [], ...m, ...site }, viewer, limit, noEmbed,
             })));
+            const pages = settled.filter(entry => entry.status === 'fulfilled').map(entry => entry.value);
             const results = [];
             const seen = new Set();
             for (const page of pages) {
@@ -287,26 +294,38 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
                 }
                 if (results.length >= limit) break;
             }
-            return {
-                results, next_cursor: null,
-                explain: [withRanking({ scope, step: 'index', ok: true, count: results.length, ms: msSince(started, now) }, pages[0])],
-            };
+            const ms = msSince(started, now);
+            const explain = pages.length
+                ? [withRanking({ scope, step: 'index', ok: true, count: results.length, ms }, pages[0])]
+                : [];
+            if (pages.length !== settled.length) {
+                for (const entry of settled) if (entry.status === 'rejected') log.warn(`[fabric] ${scope} index read: ${entry.reason && entry.reason.message}`);
+                explain.push({ scope, step: 'index', ok: false, count: 0, ms });
+            }
+            return { results, next_cursor: null, explain };
         })();
     }
 
     /** The web ladder and its merged, de-duplicated results (one explain row per step). */
-    async function runWeb({ q, viewer, limit, freshness, site, depth }) {
+    async function runWeb({ q, viewer, limit, freshness, site, depth, noEmbed = false }) {
         const explain = [];
         const merged = [];
         const seen = new Set();
+        const siteNeedle = normalizeSite(site) || null;
         const threshold = Math.min(limit, 3);
         // standard stops climbing once earlier steps found enough; deep runs every step.
         const enough = () => depth !== 'deep' && merged.length >= threshold;
+        const matchesSite = (r) => {
+            if (!siteNeedle) return true;
+            const host = hostOf(r && r.url);
+            return hostMatches(host, siteNeedle);
+        };
 
         function add(results) {
             const added = [];
             for (const r of results) {
                 if (!r || !r.url) continue;
+                if (!matchesSite(r)) continue;
                 const key = urlKey(r.url);
                 if (!key || seen.has(key)) continue;
                 seen.add(key);
@@ -325,21 +344,29 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             const started = now();
             const owners = (Array.isArray(fabric.openIndexOwners) ? fabric.openIndexOwners : ['sources'])
                 .filter((o) => typeof o === 'string' && o);
-            const pages = await Promise.all(owners.map((owner) => searcher.run({
-                text: q, filters: { facets: [], owner }, viewer, limit,
+            const pages = await Promise.allSettled(owners.map(async (owner) => searcher.run({
+                text: q, filters: { facets: [], owner, ...(siteNeedle ? { site: siteNeedle } : {}) }, viewer, limit, noEmbed,
             })));
             const stepResults = [];
             const at = now();
+            let anyIndex = false;
             for (const page of pages) {
-                for (const doc of page.results || []) {
+                if (page.status === 'rejected') {
+                    // Keep other scopes and a healthy owner index when one read fails.
+                    log.warn(`[fabric] open index read: ${page.reason && page.reason.message}`);
+                    row('open_index', { ok: false, count: 0, ms: msSince(started, now) });
+                    continue;
+                }
+                anyIndex = true;
+                for (const doc of page.value.results || []) {
                     const r = openIndexResult(doc, at);
-                    if (r) stepResults.push(r);
+                    if (r && matchesSite(r)) stepResults.push(r);
                     if (stepResults.length >= limit) break;
                 }
                 if (stepResults.length >= limit) break;
             }
             const added = add(stepResults);
-            row('open_index', { ok: true, count: added.length, ms: msSince(started, now) });
+            if (anyIndex) row('open_index', { ok: true, count: added.length, ms: msSince(started, now) });
         }
 
         async function ladder(step, providers, { paid, v2 = false }) {
@@ -348,13 +375,21 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
             if (enough()) return skip('earlier steps answered');
 
             // A cached answer costs nothing and is served to anyone the earlier steps did not satisfy.
-            const key = cacheKey([q, 'web', step, freshness, site]);
-            let cached = null;
-            try { cached = await cache.get(key); } catch (err) { log.warn(`[fabric] cache read: ${err.message}`); }
+            // Old scoped legacy entries can be uncapped/unspecified false empties. Keep completeness in the cache
+            // identity without changing the DB format or letting hot/quick reads erase a coverage warning.
+            const scopedLegacy = !v2 && siteNeedle;
+            const key = cacheKey([q, 'web', scopedLegacy ? `${step}:scoped-v2` : step, freshness, site]);
+            const partialKey = scopedLegacy ? cacheKey([q, 'web', `${step}:scoped-v2:partial`, freshness, site]) : null;
+            let cached = null, incomplete = false;
+            try {
+                cached = await cache.get(key);
+                if (!cached && partialKey) { cached = await cache.get(partialKey); incomplete = Boolean(cached); }
+            } catch (err) { log.warn(`[fabric] cache read: ${err.message}`); }
             if (cached) {
                 const results = (Array.isArray(cached.results) ? cached.results : []).map((r) => ({ ...r, scope: 'web' }));
                 const added = add(results);
-                return row(step, { ok: true, count: added.length, ms: msSince(started, now), cached: true, cost_usd: 0 });
+                return row(step, { ok: !incomplete, count: added.length, ms: msSince(started, now), cached: true, cost_usd: 0,
+                    ...(incomplete ? { skipped: SCOPED_INCOMPLETE } : {}) });
             }
 
             if (depth === 'quick') return skip('quick search reads indexes only');
@@ -367,17 +402,24 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
                 if (stats.calls >= dailyCap()) return skip('daily cap reached');
             }
 
-            const r = v2 ? await web.search(q, { depth, limit, site, freshness }) : await web.research(q, { providers, limit });
+            // A site filter must not lose a valid host hit behind a provider's global top-`limit` cap. The v2 request
+            // carries include_domains; legacy uses a site-scoped query and its actual maximum of 20.
+            const providerLimit = siteNeedle ? Math.max(limit, 20) : limit;
+            const r = v2
+                ? await web.search(q, { depth, limit: providerLimit, site, freshness })
+                : await web.research(q, { providers, limit: providerLimit, site });
+            if (r.skipped) return skip(r.skipped);
             await recordProvider(step, r);
-            if (!r.ok) return row(step, { ok: false, count: 0, ms: r.ms, ...(r.cost_usd ? { cost_usd: r.cost_usd } : {}) });
-            const results = r.results.slice(0, limit);
+            const coverage = r.incomplete ? { skipped: SCOPED_INCOMPLETE } : {};
+            if (!r.ok) return row(step, { ok: false, count: 0, ms: r.ms, ...(r.cost_usd ? { cost_usd: r.cost_usd } : {}), ...coverage });
+            const results = r.results.filter((x) => matchesSite(x)).slice(0, limit);
             try {
-                await cache.put(key, { scope: 'web', step, results, cost_usd: r.cost_usd }, cacheTtl(freshness));
+                await cache.put(r.incomplete && partialKey ? partialKey : key, { scope: 'web', step, results, cost_usd: r.cost_usd }, cacheTtl(freshness));
             } catch (err) {
                 log.warn(`[fabric] cache write: ${err.message}`);
             }
-            add(results);
-            return row(step, { ok: true, count: results.length, ms: r.ms, cost_usd: r.cost_usd });
+            const added = add(results);
+            return row(step, { ok: !r.incomplete, count: added.length, ms: r.ms, cost_usd: r.cost_usd, ...coverage });
         }
 
         // Exchange search v2 first (several engines merged); DeepSeek's search only when it did not answer.
@@ -393,10 +435,12 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
 
     /**
      * Answer one request. Validation, defaults and QueryError are the API's contract; this function
-     * never throws for a scope the caller may not use (that is a route.explain row).
+     * never throws for a scope the caller may not use (that is a route.explain row). UnavailableError: an
+     * index read failed and no scope answered at all (an outage, never an empty 200).
      */
-    async function query(body, viewer) {
+    async function query(body, viewer, options = {}) {
         viewer = viewer || { kind: 'anonymous', subject: null };
+        const noEmbed = Boolean(options && options.noEmbed);
         const checked = contracts.validate('search.fabric-request@1', body);
         if (!checked.valid) {
             const first = checked.errors[0];
@@ -410,35 +454,57 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
         const depth = body.depth || 'standard';
         const limit = body.limit || 20;
         const cursor = body.cursor;
-        const requested = body.filters || {};
-        const site = requested.site || null;
+        if (body.filters?.site != null && !validSite(body.filters.site)) {
+            throw new QueryError('search.bad_query', 'filters.site must name a host');
+        }
+        const site = normalizeSite(body.filters?.site) || null;
+        const requested = { ...body.filters, ...(site ? { site } : {}) };
         const askedForAnswer = body.answer === true;
 
-        const runs = await Promise.all(scopes.map((scope) => {
-            if (scope === 'network') return runNetwork({ q, viewer, limit, cursor, requested });
-            if (scope === 'mine') return runMine({ q, viewer, limit, cursor, requested });
-            if (scope === 'web') return runWeb({ q, viewer, limit, freshness, site, depth });
-            return runVertical({ scope, q, viewer, limit });
+        const runs = await Promise.allSettled(scopes.map(async (scope) => {
+            if (scope === 'network') return runNetwork({ q, viewer, limit, cursor, requested, noEmbed });
+            if (scope === 'mine') return runMine({ q, viewer, limit, cursor, requested, noEmbed });
+            if (scope === 'web') return runWeb({ q, viewer, limit, freshness, site, depth, noEmbed });
+            return runVertical({ scope, q, viewer, limit, requested, noEmbed });
         }));
 
         let results = [];
         let explain = [];
         const cursors = {};
         for (let i = 0; i < scopes.length; i++) {
-            const run = runs[i];
+            const entry = runs[i];
+            if (entry.status === 'rejected') {
+                if (entry.reason instanceof QueryError) throw entry.reason;
+                log.warn(`[fabric] ${scopes[i]} index read: ${entry.reason && entry.reason.message}`);
+                explain.push({ scope: scopes[i], step: 'index', ok: false, count: 0 });
+                continue;
+            }
+            const run = entry.value;
             results.push(...run.results);
             explain.push(...run.explain);
             if (run.next_cursor) cursors[scopes[i]] = run.next_cursor;
         }
 
-        // Freshness is a property of the result, whichever scope found it; a site filter only narrows web pages.
+        // Freshness is a property of the result, whichever scope found it; a site filter narrows results to that host
+        // (the web ladder already scopes by host, and the network scope's per-site facade relies on this too).
         const at = now();
         if (freshness !== 'any') results = results.filter((r) => isFresh(r.published_at, freshness, at));
-        if (site) results = results.filter((r) => r.scope !== 'web' || hostMatches(r.site, site));
+        if (site) results = results.filter((r) => hostMatches(hostOf(r.url), site));
         results = results.slice(0, MAX_RESULTS);
 
         const groups = {};
         for (const scope of scopes) groups[scope] = results.filter((r) => r.scope === scope).length;
+
+        // A failed index read keeps the healthy scopes' hits (a partial answer, its row ok: false). But when an index
+        // read failed and nothing else answered (no step ok, nothing found), the empty list is an outage, not "no
+        // matches": every caller must be able to tell the two apart, so the fabric throws as it did before.
+        const indexFailed = explain.some((e) => (e.step === 'index' || e.step === 'open_index') && e.ok === false && !e.skipped);
+        const answered = results.length > 0 || explain.some((e) => e.ok === true || Number(e.count) > 0);
+        if (indexFailed && !answered) {
+            throw new UnavailableError('the search index is temporarily unavailable', {
+                results: [], groups, route: { explain: explain.slice(0, MAX_EXPLAIN) },
+            });
+        }
 
         if (askedForAnswer) {
             explain.push({ scope: scopes[0], step: 'answer', ok: false, skipped: 'answers are not on yet' });
@@ -520,4 +586,4 @@ function createFabric({ config, searcher, cache, web, db, now = () => Date.now()
     return { query, providers };
 }
 
-module.exports = { createFabric, VERTICALS, urlKey, cacheTtl };
+module.exports = { createFabric, VERTICALS, urlKey, cacheTtl, RESULT_VISIBILITY, withVisibility };

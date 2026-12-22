@@ -23,7 +23,7 @@ const express = require('express');
 const { http } = require('openvibe-contracts');
 const cache = require('openvibe-shared/cache-policy');
 const pkg = require('../../package.json');
-const { QueryError } = require('./query');
+const { QueryError, UnavailableError } = require('./query');
 const { AuthError } = require('../auth');
 const protectedResource = require('../protected-resource');
 const { SEARCH_LIMITS } = require('./fabric');
@@ -328,6 +328,10 @@ async function callTool(id, params, req, viewer, { fabric, searchLimit }) {
         // Per MCP a tool error is a result, not a JSON-RPC error: the caller can read it and retry.
         if (err instanceof QueryError) {
             return { response: result(id, { content: [{ type: 'text', text: err.message }], isError: true }) };
+        }
+        // An index outage is not "no results": the caller is told to ask again, never handed an empty answer.
+        if (err instanceof UnavailableError) {
+            return { response: result(id, { content: [{ type: 'text', text: 'Search is temporarily unavailable (the index could not be read). Ask again in half a minute.' }], isError: true }) };
         }
         throw err;
     }
