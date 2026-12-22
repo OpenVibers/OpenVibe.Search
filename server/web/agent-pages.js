@@ -5,9 +5,17 @@
 // answer; the front page and /updates are indexable and carry the discovery tags in their HTML.
 const PUBLIC_PATH_RE = /^\/(?:$|updates$)/;
 
+// The page reads req.query, which Express parses before the router: a router called directly had none, so a result
+// twin (/?q=… or /index.md?q=…) was the front page under a results canonical (12-21). Repeated keys become arrays.
+function queryOf(search) {
+    const query = Object.create(null);
+    for (const [k, v] of new URLSearchParams(search)) query[k] = k in query ? [].concat(query[k], v) : v;
+    return query;
+}
+
 function anonymousRequest(path, search = '') {
     return {
-        method: 'GET', url: path + search, originalUrl: path + search, path, params: {}, query: {},
+        method: 'GET', url: path + search, originalUrl: path + search, path, params: {}, query: queryOf(search),
         headers: { accept: 'text/html', host: 'search.openvibe.network' }, cookies: {},
         protocol: 'https', secure: true, ip: '127.0.0.1', ips: [], subdomains: [], hostname: 'search.openvibe.network',
         get(name) { return this.headers[String(name || '').toLowerCase()] || ''; },

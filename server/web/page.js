@@ -19,6 +19,7 @@ const seo = require('openvibe-shared/seo');
 const cache = require('openvibe-shared/cache-policy');
 const { AuthError, ANONYMOUS } = require('../auth');
 const { QueryError, one } = require('../api/query');
+const { PUBLIC_PATH_RE: TWINNED_PATH_RE } = require('./agent-pages');
 
 const SITE_NAME = 'OpenVibe.Search';
 const SITE_DESCRIPTION = 'Search jobs, streams, clips, blog posts, hosting plans, coupons, reviews, tools and help from every OpenVibe site in one place.';
@@ -643,18 +644,28 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
     const origin = String(baseUrl).replace(/\/+$/, '');
     const router = express.Router();
     // Markdown twin requests and the agent manifest/MCP card go to openvibe-shared/agent-layer, mounted after this
-    // router: .md paths, ?format=markdown, an explicit text/markdown preference, and the manifest/MCP paths (any
-    // other /.well-known/ file stays this router's, exactly as security.txt does on Chat).
+    // router: .md paths, ?format=markdown, the manifest/MCP paths (any other /.well-known/ file stays this router's,
+    // exactly as security.txt does on Chat), and a text/markdown preference on a page that has a twin. Every other
+    // path stays this router's whatever Accept says: an agent that prefers Markdown got a 404 for /robots.txt,
+    // /llms.txt and /sitemap.xml, and a signed-in /saved lost its own page (12-21).
     router.use((req, res, next) => {
         const p = String(req.path || '');
         const agentPath = p === '/.well-known/agent.json' || p === '/.well-known/mcp.json' || p === '/.well-known/mcp';
+        const twinned = TWINNED_PATH_RE.test(p.replace(/\/+$/, '') || '/');
+        // One address per page: /updates/ answered a second twin naming /updates/ as its page.
+        if (twinned && p !== '/' && p.endsWith('/') && (req.method === 'GET' || req.method === 'HEAD')) {
+            const at = req.originalUrl.indexOf('?');
+            return res.redirect(301, `/updates${at < 0 ? '' : req.originalUrl.slice(at)}`);
+        }
         if (agentPath || p.endsWith('.md') || (req.query && req.query.format === 'markdown')
-            || req.accepts(['html', 'text/markdown']) === 'text/markdown') return next('router');
+            || (twinned && req.accepts(['html', 'text/markdown']) === 'text/markdown')) return next('router');
         return next();
     });
 
     // What shipped on OpenVibe.Search: the shared update log every OpenVibe site has.
     router.get('/updates', (_req, res) => {
+        // The same address answers its Markdown twin to a reader that prefers it: a cache must not hand one to the other.
+        res.setHeader('Vary', 'Accept');
         res.setHeader('Content-Security-Policy', CSP);
         res.setHeader('X-Frame-Options', 'DENY');
         res.setHeader('Cache-Control', cache.htmlHeaders({ maxAge: 60 }));
