@@ -4,6 +4,9 @@
  * Markdown, as agent fetchers do, gets a twin only where a page has one (/ and /updates); the crawl files and the
  * signed-in /saved page answer it exactly as they answer a browser, and a private page never gets a twin. A page and
  * its twin at one address say Vary: Accept and carry different validators, so no cache hands one to the other.
+ * A result twin reads its query as the browser's page does (scalar, repeated and bracketed keys, cursors), says why it
+ * has no page (400 refused, 503 retryable, 404 missing), is never kept, and searches at /index.md only once the vhost
+ * limit is confirmed (SEARCH_NAMED_RESULT_TWINS=1).
  */
 const assert = require('assert');
 const fs = require('fs');
@@ -16,6 +19,12 @@ let svc;
 // What agent fetchers send: Markdown first, HTML and anything else after it.
 const AGENT = 'text/markdown, text/html, */*';
 const get = (p, headers = {}) => request(svc.base, 'GET', p, { headers });
+const head = (p, headers = {}) => fetch(svc.base + p, { method: 'HEAD', headers });
+const manual = (p, headers = {}) => fetch(svc.base + p, { headers, redirect: 'manual' });
+// The three ways to ask for a twin: by address, by selector (repeated as well), and by Accept alone.
+const spellings = (x) => [[`/index.md?${x}`, {}], [`/?${x}&format=markdown`, {}], [`/?${x}&format=markdown&format=markdown`, {}], [`/?${x}`, { accept: AGENT }]];
+const titleOf = (html) => (/<title>([^<]*)<\/title>/.exec(html) || [])[1];
+const paged = (text) => (text.match(/Paged result \d\d/g) || []).sort();
 const varies = (r) => String(r.headers.get('vary') || '').split(/,\s*/).includes('Accept');
 const alice = ids.newId('user');
 
@@ -23,6 +32,11 @@ t('boot', async () => {
     svc = await boot();
     await svc.store.apply(doc({ id: 'neg-pub', title: 'Negotiated kestrel', canonical_url: 'https://openvibe.wiki/p/kestrel' }));
     await svc.saved.save(alice, { name: 'Private zebra watch', q: 'zebra', filters: { owner: 'wiki', facets: [] } });
+    // More than one page (20 a page) of one search, to page through.
+    for (let i = 1; i <= 23; i++) {
+        const n = String(i).padStart(2, '0');
+        await svc.store.apply(doc({ id: `paged-${n}`, title: `Paged result ${n}`, summary: 'pagedharrier', body: 'pagedharrier', canonical_url: `https://openvibe.wiki/p/paged-${n}` }));
+    }
 });
 
 t('the crawl files answer a reader that prefers Markdown exactly as they answer anyone else', async () => {
@@ -101,8 +115,145 @@ t('nginx gives a twin the page\'s query limit: /index.md?q= runs the same search
     const block = /location ~ "\^\/\(index\|updates\)\\\.md\$" \{([^}]*\{[^}]*\}[^}]*)\}/.exec(conf);
     assert.ok(block, 'the twin location');
     assert.match(block[1], /limit_req zone=ovsearch_query burst=40 nodelay;/);
+    // Until the deployed vhost is confirmed (SEARCH_NAMED_RESULT_TWINS=1), a named search goes to /, which has it.
+    const front = /location = \/ \{([^}]*\{[^}]*\}[^}]*)\}/.exec(conf);
+    assert.ok(front, 'the search page location');
+    assert.match(front[1], /limit_req zone=ovsearch_query burst=40 nodelay;/);
+    assert.match(conf, /limit_req_zone \$binary_remote_addr zone=ovsearch_query:10m rate=10r\/s;/);
+});
+
+t('a result twin reads its query as the page does: scalar, repeated and bracketed keys, every spelling, GET and HEAD', async () => {
+    const inputs = ['q=kestrel', 'q=kestrel&q=zzqq', 'q[]=kestrel', 'q%5B%5D=kestrel', 'q=kestrel&owner[]=wiki', 'q=kestrel&owner[]=blog',
+        'q=kestrel&owner=wiki&owner=blog', 'q=kestrel&type%5B%5D=page', 'q=kestrel&type[]=post'];
+    const found = {};
+    for (const x of inputs) {
+        // The oracle: what a browser gets for the same query string.
+        const html = await get(`/?${x}`, { accept: 'text/html' });
+        assert.strictEqual(html.status, 200, x);
+        const title = titleOf(html.text);
+        const hit = html.text.includes('Negotiated kestrel');
+        found[x] = hit;
+        for (const [p, headers] of spellings(x)) {
+            const r = await get(p, headers);
+            assert.strictEqual(r.status, 200, p);
+            assert.match(r.headers.get('content-type'), /^text\/markdown/, `${p} is a twin`);
+            assert.ok(r.text.includes(`title: ${JSON.stringify(title)}`), `${p} is the page the browser got (${title})`);
+            assert.strictEqual(r.text.includes('Negotiated kestrel'), hit, `${p} has the browser's results`);
+            const h = await head(p, headers);
+            assert.strictEqual(h.status, 200, `HEAD ${p}`);
+            assert.match(h.headers.get('content-type'), /^text\/markdown/, `HEAD ${p} is a twin`);
+            assert.strictEqual(h.headers.get('etag'), r.headers.get('etag'), `HEAD ${p} describes the same twin`);
+        }
+    }
+    // The oracle itself: the bracketed and repeated spellings search, and their filters apply.
+    assert.deepStrictEqual(found, {
+        'q=kestrel': true, 'q=kestrel&q=zzqq': true, 'q[]=kestrel': true, 'q%5B%5D=kestrel': true, 'q=kestrel&owner[]=wiki': true,
+        'q=kestrel&owner[]=blog': false, 'q=kestrel&owner=wiki&owner=blog': true, 'q=kestrel&type%5B%5D=page': true, 'q=kestrel&type[]=post': false,
+    });
+});
+
+t('a cursor pages a result twin exactly as it pages the page, scalar or bracketed', async () => {
+    const first = await get('/?q=pagedharrier', { accept: 'text/html' });
+    const more = /class="more" href="\/\?([^"]+)"/.exec(first.text);
+    assert.ok(more, 'the page has more results');
+    const cursor = new URLSearchParams(more[1].replace(/&amp;/g, '&')).get('cursor');
+    const second = await get(`/?q=pagedharrier&cursor=${encodeURIComponent(cursor)}`, { accept: 'text/html' });
+    const want = paged(second.text);
+    assert.ok(want.length > 0, 'the second page has results');
+    assert.ok(want.every((x) => !paged(first.text).includes(x)), 'the second page is not the first');
+    for (const x of [`cursor=${encodeURIComponent(cursor)}`, `cursor[]=${encodeURIComponent(cursor)}`, `cursor=${encodeURIComponent(cursor)}&cursor=x`]) {
+        for (const [p, headers] of spellings(`q=pagedharrier&${x}`)) {
+            const r = await get(p, headers);
+            assert.strictEqual(r.status, 200, p);
+            assert.deepStrictEqual(paged(r.text), want, `${p} is the second page`);
+        }
+    }
+});
+
+t('a twin says why it has no page: 400 for a refused search, 503 to ask again, 404 for no page', async () => {
+    for (const [p, headers] of spellings('q=kestrel&cursor=not-a-cursor')) {
+        const r = await get(p, headers);
+        assert.strictEqual(r.status, 400, `${p} is the reader's to fix`);
+        assert.match(r.headers.get('content-type'), /^application\/problem\+json/);
+        assert.strictEqual(r.body.code, 'search.bad_cursor', p);
+        assert.strictEqual(r.headers.get('cache-control'), 'no-store', p);
+    }
+    for (const [p, headers] of spellings('q=kestrel&owner=Not%20An%20Owner')) {
+        const r = await get(p, headers);
+        assert.strictEqual(r.status, 400, p);
+        assert.strictEqual(r.body.code, 'search.bad_query', p);
+    }
+    const run = svc.searcher.run;
+    svc.searcher.run = async () => { throw new Error('the index store is down'); };
+    try {
+        for (const [p, headers] of spellings('q=kestrel')) {
+            const r = await get(p, headers);
+            assert.strictEqual(r.status, 503, `${p} is retryable`);
+            assert.strictEqual(r.body.code, 'search.unavailable', p);
+            assert.ok(Number(r.headers.get('retry-after')) > 0, `${p} says when`);
+            assert.strictEqual(r.headers.get('cache-control'), 'no-store', p);
+            assert.ok(!r.text.includes('the index store is down'), `${p} does not show the cause`);
+        }
+    } finally {
+        svc.searcher.run = run;
+    }
+    for (const p of ['/nowhere.md', '/saved.md']) assert.strictEqual((await get(p)).status, 404, `${p} has no page`);
+    assert.strictEqual((await get('/index.md?q=kestrel')).status, 200, 'the store is back');
+});
+
+t('a result twin is never kept; the front page and /updates keep their cache policy and validators', async () => {
+    await svc.store.apply(doc({ id: 'gone-pub', title: 'Withdrawn osprey', canonical_url: 'https://openvibe.wiki/p/osprey' }));
+    for (const [p, headers] of spellings('q=osprey')) {
+        const r = await get(p, headers);
+        assert.ok(r.text.includes('Withdrawn osprey'), p);
+        assert.strictEqual(r.headers.get('cache-control'), 'no-store', `${p} is not kept`);
+    }
+    await svc.store.remove('wiki', 'page', 'gone-pub');
+    for (const [p, headers] of spellings('q=osprey')) {
+        const r = await get(p, headers);
+        assert.ok(!r.text.includes('Withdrawn osprey'), `${p} no longer shows the withdrawn document`);
+        assert.strictEqual(r.headers.get('cache-control'), 'no-store', p);
+    }
+    for (const [p, headers, policy] of [['/index.md', {}, 'public, max-age=300'], ['/', { accept: AGENT }, 'private, max-age=300'],
+        ['/updates.md', {}, 'public, max-age=300'], ['/updates', { accept: AGENT }, 'private, max-age=300']]) {
+        const r = await get(p, headers);
+        assert.strictEqual(r.headers.get('cache-control'), policy, `${p} keeps its policy`);
+        const tag = r.headers.get('etag');
+        assert.match(String(tag), /^W\/"md-/, `${p} keeps its validator`);
+        assert.strictEqual((await get(p, { ...headers, 'if-none-match': tag })).status, 304, `${p} revalidates`);
+    }
+    const page = await get('/updates', { accept: 'text/html' });
+    assert.strictEqual(page.headers.get('cache-control'), 'public, max-age=60, stale-while-revalidate=3600');
+});
+
+t('/index.md?q= searches there only with SEARCH_NAMED_RESULT_TWINS=1; until then it goes to the limited address', async () => {
+    for (const [p, to] of [['/index.md?q=kestrel', '/?q=kestrel&format=markdown'], ['/index.md?q[]=kestrel&format=html', '/?q%5B%5D=kestrel&format=markdown'],
+        ['/index.md?cursor=abc', '/?cursor=abc&format=markdown']]) {
+        const r = await manual(p);
+        assert.strictEqual(r.status, 302, p);
+        assert.strictEqual(r.headers.get('location'), to, p);
+        assert.strictEqual(r.headers.get('cache-control'), 'no-store', p);
+    }
+    assert.strictEqual((await manual('/index.md')).status, 200, 'the front page twin is where it was');
+    assert.strictEqual((await manual('/updates.md?q=kestrel')).status, 200, '/updates has no search');
 });
 
 t('shutdown', async () => { await svc.stop(); });
+
+t('with SEARCH_NAMED_RESULT_TWINS=1 the named twin searches at its own address', async () => {
+    const on = await boot({ env: { SEARCH_NAMED_RESULT_TWINS: '1' } });
+    try {
+        await on.store.apply(doc({ id: 'named-pub', title: 'Named kestrel', canonical_url: 'https://openvibe.wiki/p/named' }));
+        for (const p of ['/index.md?q=kestrel', '/index.md?q[]=kestrel&format=markdown&format=markdown']) {
+            const r = await fetch(on.base + p, { redirect: 'manual' });
+            assert.strictEqual(r.status, 200, p);
+            assert.match(r.headers.get('content-type'), /^text\/markdown/);
+            assert.strictEqual(r.headers.get('cache-control'), 'no-store', p);
+            assert.ok((await r.text()).includes('Named kestrel'), `${p} carries the results`);
+        }
+    } finally {
+        await on.stop();
+    }
+});
 
 t.run();

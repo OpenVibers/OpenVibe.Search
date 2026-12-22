@@ -640,7 +640,29 @@ function savedRow(s) {
         + `<form method="post" action="/saved/${esc(s.id)}/delete"><button type="submit" class="saved-remove">Remove</button></form></li>`;
 }
 
-function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network', newestPublic = null, releasedAt = null, owners = DEFAULT_EVENT_OWNERS, frontData = null, saved = null }) {
+/** The search a parsed query string asks for, read the one way the page reads it: a repeated or bracketed key
+ *  (q=a&q=b, q[]=a) gives its first value. A cursor alone is a results page too: it pages through a search. */
+function searchOf(query) {
+    const v = query || {};
+    const q = String(one(v.q) || '').slice(0, 500);
+    const owner = one(v.owner) ? String(one(v.owner)) : '';
+    const type = one(v.type) ? String(one(v.type)) : '';
+    const cursor = one(v.cursor);
+    const searching = Boolean(q.trim() || owner || type);
+    return { q, owner, type, cursor, searching, results: searching || Boolean(cursor) };
+}
+
+// A result twin is never kept, by a shared cache or the reader's own: a withdrawn document's snippet must be gone from
+// the next answer, and the CDN purge of a removal (server/purge.js) reaches the document's own address, not a search
+// of it. The agent layer sets its own Cache-Control for a twin (public or private, max-age=300), so every value set on
+// this response from here on becomes no-store. The front page's and /updates' twins keep theirs.
+function neverKept(res) {
+    const set = res.setHeader.bind(res);
+    res.setHeader = (name, value) => set(name, /^cache-control$/i.test(String(name)) ? 'no-store' : value);
+    res.setHeader('Cache-Control', 'no-store');
+}
+
+function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network', newestPublic = null, releasedAt = null, owners = DEFAULT_EVENT_OWNERS, frontData = null, saved = null, namedResultTwins = false }) {
     const origin = String(baseUrl).replace(/\/+$/, '');
     const router = express.Router();
     // Markdown twin requests and the agent manifest/MCP card go to openvibe-shared/agent-layer, mounted after this
@@ -652,14 +674,29 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
         const p = String(req.path || '');
         const agentPath = p === '/.well-known/agent.json' || p === '/.well-known/mcp.json' || p === '/.well-known/mcp';
         const twinned = TWINNED_PATH_RE.test(p.replace(/\/+$/, '') || '/');
+        const read = req.method === 'GET' || req.method === 'HEAD';
+        const at = req.originalUrl.indexOf('?');
+        const raw = at < 0 ? '' : req.originalUrl.slice(at + 1);
         // One address per page: /updates/ answered a second twin naming /updates/ as its page.
-        if (twinned && p !== '/' && p.endsWith('/') && (req.method === 'GET' || req.method === 'HEAD')) {
-            const at = req.originalUrl.indexOf('?');
-            return res.redirect(301, `/updates${at < 0 ? '' : req.originalUrl.slice(at)}`);
+        if (twinned && p !== '/' && p.endsWith('/') && read) return res.redirect(301, `/updates${raw ? `?${raw}` : ''}`);
+        // The selector is read as the agent layer reads it, the first format= value: the extended parser made
+        // ?format=markdown&format=markdown an array, so this router answered HTML to a twin request (12-22).
+        const named = p.endsWith('.md') || new URLSearchParams(raw).get('format') === 'markdown';
+        if (!agentPath && !named && !(twinned && req.accepts(['html', 'text/markdown']) === 'text/markdown')) return next();
+        const page = p === '/index.md' ? '/' : p.endsWith('.md') ? p.slice(0, -3) : p;
+        if (read && page === '/' && searchOf(req.query).results) {
+            // /index.md?q= searches only once the vhost gives the .md location the page's limit (deploy/nginx,
+            // SEARCH_NAMED_RESULT_TWINS=1); until then it is the same twin at the address nginx already limits.
+            if (p === '/index.md' && !namedResultTwins) {
+                const u = new URLSearchParams(raw);
+                u.delete('format');
+                u.append('format', 'markdown');
+                res.setHeader('Cache-Control', 'no-store');
+                return res.redirect(302, `/?${u.toString()}`);
+            }
+            neverKept(res);
         }
-        if (agentPath || p.endsWith('.md') || (req.query && req.query.format === 'markdown')
-            || (twinned && req.accepts(['html', 'text/markdown']) === 'text/markdown')) return next('router');
-        return next();
+        return next('router');
     });
 
     // What shipped on OpenVibe.Search: the shared update log every OpenVibe site has.
@@ -743,11 +780,7 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
         res.setHeader('Vary', 'Accept, Cookie');
         if (!wantsHtml) return res.type('text/plain').send(TEXT_INDEX);
 
-        const q = String(one(req.query.q) || '').slice(0, 500);
-        const owner = one(req.query.owner) ? String(one(req.query.owner)) : '';
-        const type = one(req.query.type) ? String(one(req.query.type)) : '';
-        const cursor = one(req.query.cursor);
-        const searching = Boolean(q.trim() || owner || type);
+        const { q, owner, type, cursor, searching } = searchOf(req.query);
         res.setHeader('Content-Security-Policy', CSP);
         res.setHeader('X-Frame-Options', 'DENY');
         res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -784,6 +817,8 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
             } catch (err) {
                 if (!(err instanceof QueryError)) return next(err);
                 status = 400;
+                // The Markdown twin answers a refused search as a 400 of its own (server/web/agent-pages.js).
+                if (res.locals) res.locals.queryError = { code: err.code, detail: err.message };
                 body = `<p class="empty">${esc(err.message)}.</p>`;
             }
         }
