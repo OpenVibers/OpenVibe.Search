@@ -185,6 +185,11 @@ function load(env = process.env) {
             halfLifeDays: Math.max(0.01, num(env.SEARCH_FRESHNESS_HALF_LIFE_DAYS, 30)),
         },
 
+        // Markdown twins (server/web/page.js). A named result twin (/index.md?q=…) runs a search at the .md location,
+        // so it is on only with SEARCH_NAMED_RESULT_TWINS=1, once the vhost gives that location the page's limit
+        // (deploy/nginx: limit_req zone=ovsearch_query). Off, /index.md?q=… is a 302 to /?q=…&format=markdown.
+        twins: { namedResults: env.SEARCH_NAMED_RESULT_TWINS === '1' },
+
         savedSearches: {
             maxPerSubject: Math.max(1, int(env.SEARCH_SAVED_MAX_PER_SUBJECT, 50)),
             // Notifications of new matches through OpenVibe.Network (server/saved-notifier.js): off unless

@@ -21,6 +21,7 @@ const { createFrontData } = require('./web/front-data');
 const { savedRouter } = require('./api/saved');
 const { createTrending, trendingRouter, siteSet } = require('./trending');
 const { pageRouter } = require('./web/page');
+const { createAgentPages, TwinError } = require('./web/agent-pages');
 const { webhookRouter } = require('./api/webhook');
 const { createLimits } = require('./actor-limits');
 const { keyRoute } = require('openvibe-shared/indexnow');
@@ -122,7 +123,7 @@ function createApp({ config, db, store, engine, auth, outbox, purges, purger, sa
     // /sitemap.xml (whose lastmods come from the index and the deployed release, never from the clock).
     // The front page's numbers and shelves (server/web/front-data.js): read as an anonymous visitor, kept five minutes.
     const frontData = createFrontData({ store, searcher, log });
-    const webPages = pageRouter({ searcher, auth, baseUrl: config.baseUrl, newestPublic: () => store.newestPublic(), releasedAt: release.full().released_at, owners: config.events.owners, frontData, saved });
+    const webPages = pageRouter({ searcher, auth, baseUrl: config.baseUrl, newestPublic: () => store.newestPublic(), releasedAt: release.full().released_at, owners: config.events.owners, frontData, saved, namedResultTwins: config.twins.namedResults });
     app.use(webPages);
     // RFC 9728: the protected-resource metadata for the MCP endpoint (server/protected-resource.js). The document a
     // client reads to learn that openvibe.network signs the tokens /mcp accepts, and the URL the 401 challenge names.
@@ -141,7 +142,8 @@ function createApp({ config, db, store, engine, auth, outbox, purges, purger, sa
     // reaches it; before the 404, so an unknown .md is a 404.
     require('openvibe-shared/agent-layer').mount(app, {
         descriptor: require('./agent-descriptor'),
-        render: require('./web/agent-pages').createAgentPages({ router: webPages }).renderPublicPage,
+        // The twin's in-process request is parsed by this app's own query parser, as a browser's is.
+        render: createAgentPages({ router: webPages, queryParser: app.get('query parser fn') }).renderPublicPage,
     });
 
     app.use((req, res) => http.sendProblem(res, 404, 'search.not_found', { detail: `no route ${req.method} ${req.path}`, ctx: req.ov }));
@@ -150,6 +152,16 @@ function createApp({ config, db, store, engine, auth, outbox, purges, purger, sa
     app.use((err, req, res, _next) => {
         if (err.type === 'entity.parse.failed') return http.sendProblem(res, 400, 'search.bad_json', { detail: 'request body is not valid JSON', ctx: req.ov });
         if (err.type === 'entity.too.large') return http.sendProblem(res, 413, 'search.too_large', { detail: 'request body too large', ctx: req.ov });
+        // A Markdown twin that has no page: a refused search is the reader's to fix (400), a search that could not be
+        // answered now is retryable (503), and neither is a 404 (server/web/agent-pages.js).
+        if (err instanceof TwinError && !res.headersSent) {
+            res.setHeader('Cache-Control', 'no-store');
+            if (err.status >= 500) {
+                res.setHeader('Retry-After', '30');
+                log.warn(`[twin] ${req.method} ${req.path}: ${err.cause ? err.cause.message || err.cause : err.message}`);
+            }
+            return http.sendProblem(res, err.status, err.code, { detail: err.message, ctx: req.ov });
+        }
         log.error(`[app] ${req.method} ${req.path}: ${err.stack || err}`);
         if (res.headersSent) return res.end();
         return http.sendProblem(res, 500, 'search.internal', { detail: 'internal error', ctx: req.ov });
