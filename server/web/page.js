@@ -19,6 +19,7 @@ const seo = require('openvibe-shared/seo');
 const cache = require('openvibe-shared/cache-policy');
 const { AuthError, ANONYMOUS } = require('../auth');
 const { QueryError, one } = require('../api/query');
+const seoPages = require('../seo-pages');
 const { PUBLIC_PATH_RE: TWINNED_PATH_RE } = require('./agent-pages');
 
 const SITE_NAME = 'OpenVibe.Search';
@@ -106,9 +107,10 @@ const TEXT_INDEX = [
  * the public front page only.
  */
 function homeJsonLd(origin, data = null) {
+    const described = seoPages.pageOf('home');
     return [
-        seo.jsonLd.website({ name: SITE_NAME, url: `${origin}/`, description: SITE_DESCRIPTION, searchUrl: `${origin}/?q={q}` }),
-        seo.jsonLd.softwareApp({ name: SITE_NAME, url: `${origin}/`, description: SITE_DESCRIPTION, category: 'SearchApplication' }),
+        ...described.jsonLd,
+        seo.jsonLd.softwareApp({ name: SITE_NAME, url: `${origin}/`, description: described.answer, category: 'SearchApplication' }),
         // What the index holds, as a list of the filtered searches the page links (only when the page shows them).
         data && data.coverage.length ? seo.jsonLd.itemList('What OpenVibe.Search holds', sourcesOf(data).map((r) => ({ name: (SOURCES[r.owner] || [r.owner])[0], url: `${origin}/?owner=${encodeURIComponent(r.owner)}` })), { url: `${origin}/` }) : null,
         seo.jsonLd.faq(FAQ.map(([q, a]) => ({ q, a }))),
@@ -149,7 +151,7 @@ function llmsTxt(origin) {
         base: origin,
         sections: [
             { title: 'Pages', links: [
-                { title: 'Search', url: `${origin}/`, note: 'the search page; ?q= and ?owner=/?type= search, results are noindex' },
+                { ...seoPages.pageOf('home').llms, url: `${origin}/` },
             ] },
             // A JSON API is what an agent came for, not something to skip (AGT-5 review).
             { title: 'API', links: [
@@ -162,7 +164,7 @@ function llmsTxt(origin) {
             ] },
         ],
         optional: [
-            { title: 'What shipped', url: `${origin}/updates`, note: "the site's update log" },
+            { ...seoPages.pageOf('updates').llms, url: `${origin}/updates` },
             { title: 'Sitemap', url: `${origin}/sitemap.xml` },
             { title: 'robots.txt', url: `${origin}/robots.txt` },
             { title: 'Release', url: `${origin}/release.json`, note: 'the deployed release manifest (JSON)' },
@@ -217,9 +219,8 @@ function llmsFullTxt(origin) {
  * leaves it off), and /updates carries the deployed release's date.
  */
 function sitemapXml(origin, { indexLastmod = null, releasedAt = null } = {}) {
-    const entries = [{ loc: `${origin}/`, ...(indexLastmod ? { lastmod: indexLastmod } : {}), changefreq: 'hourly', priority: 1.0 }];
-    if (releasedAt) entries.push({ loc: `${origin}/updates`, lastmod: releasedAt, changefreq: 'weekly', priority: 0.5 });
-    else entries.push({ loc: `${origin}/updates` });
+    // The same descriptions as each page's head and twin; the data dates stay the caller's hints.
+    const entries = seoPages.sitemapEntries({ indexLastmod, releasedAt });
     return seo.sitemapXml(entries);
 }
 
@@ -408,15 +409,19 @@ function frontSections(data) {
 }
 
 // ownHeading: the body brings its own <h1> (the update log), so the search page's heading and lede stay out.
-function layout({ title, q, owner, type, body, noindex, canonical, jsonLd, front = false, ownHeading = false, after = '', description = SITE_DESCRIPTION, heroAside = '', compact = false }) {
-    const url = noindex ? undefined : canonical;
+function layout({ title, q, owner, type, body, noindex, canonical, jsonLd, described = null, front = false, ownHeading = false, after = '', description = SITE_DESCRIPTION, heroAside = '', compact = false }) {
+    const url = noindex ? undefined : (described ? described.url : canonical);
     return shell.page({
         ...FRAME,
-        title, description, canonical: url, jsonLd,
-        agentLayer: !noindex,
-        robots: noindex ? 'noindex, nofollow' : 'index, follow, max-image-preview:large, max-snippet:-1',
+        title: described ? described.title : title,
+        ...(described ? { titleSuffix: '' } : {}),
+        description: described ? described.answer : description,
+        canonical: url, jsonLd,
+        agentLayer: described ? true : !noindex,
+        ...(described ? { llms: '/llms.txt' } : {}),
+        robots: described ? described.robots : (noindex ? 'noindex, nofollow' : 'index, follow, max-image-preview:large, max-snippet:-1'),
         // The AI summary (and its WebPage JSON-LD) only where the page may be indexed, like the rest of the JSON-LD.
-        ...(noindex ? {} : { summary: SITE_DESCRIPTION, url }),
+        ...(noindex ? {} : { summary: described ? described.answer : SITE_DESCRIPTION, url }),
         head: [
             '<meta name="color-scheme" content="light dark">',
             ICON_LINKS,
@@ -701,14 +706,15 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
 
     // What shipped on OpenVibe.Search: the shared update log every OpenVibe site has.
     router.get('/updates', (_req, res) => {
+        const described = seoPages.pageOf('updates');
         // The same address answers its Markdown twin to a reader that prefers it: a cache must not hand one to the other.
         res.setHeader('Vary', 'Accept');
         res.setHeader('Content-Security-Policy', CSP);
         res.setHeader('X-Frame-Options', 'DENY');
         res.setHeader('Cache-Control', cache.htmlHeaders({ maxAge: 60 }));
         // This page has a Markdown twin (/updates.md), so its header names it, as the head tags do.
-        res.setHeader('Link', seo.linkHeaderTags(`${origin}/updates`, `${origin}/llms.txt`).header);
-        res.type('html').send(layout({ title: 'What shipped on OpenVibe.Search', q: '', owner: '', type: '', ownHeading: true, body: frame.updatesBody({ service: 'search', siteName: 'OpenVibe.Search' }) + `<script src="${ovServe.url('shipped.js')}" defer></script>`, canonical: `${origin}/updates` }));
+        res.setHeader('Link', described.linkHeader);
+        res.type('html').send(layout({ title: described.title, q: '', owner: '', type: '', ownHeading: true, body: frame.updatesBody({ service: 'search', siteName: 'OpenVibe.Search' }) + `<script src="${ovServe.url('shipped.js')}" defer></script>`, canonical: described.url, jsonLd: described.jsonLd, described }));
     });
 
     // Crawl files (openvibe-shared/seo): the existing robots rules kept, plus /llms.txt and /sitemap.xml.
@@ -824,6 +830,7 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
         }
         // JSON-LD only where the page may be indexed: the plain front page, never a result page.
         const isFront = !searching && status === 200;
+        const described = isFront ? seoPages.pageOf('home') : null;
         const jsonLd = isFront ? homeJsonLd(origin, data) : null;
         const twinParams = new URLSearchParams();
         if (q) twinParams.set('q', q);
@@ -831,8 +838,8 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
         if (type) twinParams.set('type', type);
         if (cursor) twinParams.set('cursor', cursor);
         const twinCanonical = `${origin}/${twinParams.toString() ? `?${twinParams.toString()}` : ''}`;
-        res.setHeader('Link', seo.linkHeaderTags(twinCanonical, `${origin}/llms.txt`).header);
-        res.status(status).type('html').send(layout({ title: q ? `${q} · OpenVibe.Search` : isFront ? FRONT_TITLE : 'OpenVibe.Search', q, owner, type, body, noindex: searching, canonical: `${origin}/`, jsonLd, front: isFront, compact: searching, after: isFront ? after : '', heroAside: isFront ? front.statList : '' }));
+        res.setHeader('Link', described ? described.linkHeader : seo.linkHeaderTags(twinCanonical, `${origin}/llms.txt`).header);
+        res.status(status).type('html').send(layout({ title: q ? `${q} · OpenVibe.Search` : isFront ? described.title : 'OpenVibe.Search', q, owner, type, body, noindex: searching, canonical: described ? described.url : `${origin}/`, jsonLd, described, front: isFront, compact: searching, after: isFront ? after : '', heroAside: isFront ? front.statList : '' }));
     });
 
     // A browser asking for a page nothing serves gets the site's own 404 page; an API path, another
