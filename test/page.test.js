@@ -88,9 +88,10 @@ t('the front page is a search form, indexable, no-store, with a strict CSP', asy
     // (an ItemList of the sources the page links) and the questions it shows (FAQPage).
     const ld = [...r.text.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)].map((m) => JSON.parse(m[1]));
     // (and the WebPage of the AI summary).
-    assert.deepStrictEqual(ld.map((o) => o['@type']), ['WebSite', 'WebApplication', 'ItemList', 'FAQPage', 'Organization', 'WebPage']);   // Organization: Shared 4.13 headTags
+    assert.deepStrictEqual(ld.map((o) => o['@type']), ['WebSite', 'Organization', 'WebApplication', 'ItemList', 'FAQPage', 'WebPage']);
     assert.strictEqual(ld[0].potentialAction.target.urlTemplate.endsWith('/?q={search_term_string}'), true);
-    assert.ok(ld[0].url.endsWith('/') && ld[1].url.endsWith('/'));
+    assert.strictEqual(ld[0].url, 'https://search.openvibe.network');
+    assert.ok(ld[2].url.endsWith('/'));
     assert.ok(r.text.includes('<div id="navbar-mount"') && r.text.includes('id="ov-footer"'), 'the OpenVibe Frame (4.190.0: the mount wraps the server-rendered nav, with the site name\u2019s dropdown inside)');
     assert.ok(r.text.includes('data-ov-shipped="latest" data-service="search" href="/updates"'), 'what shipped');
     // Boost (openvibe-shared 2.2.0): every page carries the release marker and the swap script, and <main id="main">

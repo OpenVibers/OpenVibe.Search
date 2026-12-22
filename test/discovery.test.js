@@ -38,7 +38,7 @@ t('GET /llms.txt: what the site is, its public pages and its public endpoints, c
     assert.match(r.headers.get('content-type'), /text\/plain/);
     assert.strictEqual(r.headers.get('cache-control'), 'public, max-age=3600, stale-while-revalidate=3600');
     assert.match(r.text, /^# OpenVibe\.Search/m);
-    assert.ok(r.text.includes(`- [Search](${origin()}/index.md)`), 'the front page');
+    assert.ok(r.text.includes(`- [OpenVibe.Search: search every OpenVibe site at once](${origin()}/index.md)`), 'the front page');
     assert.ok(r.text.includes(`(${origin()}/updates.md)`), 'the update log');
     assert.ok(r.text.includes(`(${origin()}/api/v1/search?q=)`), 'the public query API');
     assert.ok(r.text.includes(`(${origin()}/sitemap.xml)`));
@@ -64,13 +64,14 @@ t('GET /sitemap.xml: the public pages, lastmod from the newest public document, 
     assert.strictEqual(r.status, 200);
     assert.match(r.headers.get('content-type'), /application\/xml/);
     assert.strictEqual(r.headers.get('cache-control'), 'public, max-age=3600, stale-while-revalidate=3600');
-    assert.ok(r.text.includes(`<loc>${origin()}/</loc>`), 'the front page');
-    assert.ok(r.text.includes(`<loc>${origin()}/updates</loc>`), 'the update log');
+    // The sitemap comes from the described public pages (their canonical production URLs).
+    assert.ok(r.text.includes('<loc>https://search.openvibe.network/</loc>'), 'the front page');
+    assert.ok(r.text.includes('<loc>https://search.openvibe.network/updates</loc>'), 'the update log');
     // The front page's lastmod is the newest PUBLIC document's time — not the clock, and not the
     // newer private document (2026-09-20), which never appears anywhere in the file.
     const front = /<url><loc>([^<]+)<\/loc><lastmod>([^<]+)<\/lastmod>/.exec(r.text);
     assert.ok(front, 'the front page has a lastmod');
-    assert.strictEqual(front[1], `${origin()}/`);
+    assert.strictEqual(front[1], 'https://search.openvibe.network/');
     assert.strictEqual(front[2], '2026-09-10');
     assert.ok(!r.text.includes('2026-09-20'), 'the private document never moves the sitemap');
     for (const p of ['/api/', '/internal/', '/?', 'openvibe.wiki']) assert.ok(!r.text.includes(p), `no ${p}`);
