@@ -60,7 +60,9 @@ function siteSet(contracts) {
     return out;
 }
 
-/** The live product sites (a manifest with a site, its domains and a live public exposure): who should have search boxes. */
+/** The live product sites (a manifest with a site, its domains and a live public exposure): who should have search boxes.
+ *  All or nothing: one manifest that cannot be read makes the whole list unknown (empty, so coverage is null), never a
+ *  shorter list whose products all counted. */
 function productSites(contracts) {
     const out = [];
     try {
@@ -70,7 +72,7 @@ function productSites(contracts) {
             if (!s.site || !domains.length || !s.exposure || s.exposure.state !== 'live') continue;
             out.push({ product: String(s.id), name: String(s.site.name || s.name || s.id), domains });
         }
-    } catch { /* unknown: stats say coverage null */ }
+    } catch { return []; /* unknown: stats say coverage null */ }
     return out;
 }
 

@@ -106,6 +106,14 @@ const T0 = Date.UTC(2026, 10, 15, 21, 30);
         // An unreadable product list is unknown, never "every product counts".
         assert.deepStrictEqual(productSites({}), []);
         assert.strictEqual((await createTrending({ db: h.db, now: () => clock }).stats()).coverage, null);
+        // One manifest that cannot be read makes the whole list unknown: Exchange counted, but Live after the broken entry
+        // was never looked at, so "1 of 1 counting, none silent" would be a lie.
+        const live = (id, domain) => ({ id, name: id, domains: [domain], site: { name: id }, exposure: { state: 'live' } });
+        for (const broken of [null, { ...live('odd', 'x'), domains: 'openvibe.odd' }]) {
+            const partial = productSites({ services: { manifests: [live('exchange', 'openvibe.exchange'), broken, live('nobox', 'openvibe.nobox')] } });
+            assert.deepStrictEqual(partial, [], 'a manifest list read only in part is unknown');
+            assert.strictEqual((await createTrending({ db: h.db, now: () => clock, products: partial }).stats()).coverage, null);
+        }
 
         // No visitor or address anywhere in the database's trend rows.
         const vis = await h.db.prepare('SELECT visitor FROM search_trend_visitors LIMIT 1').get();
