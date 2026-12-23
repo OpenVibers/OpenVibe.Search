@@ -28,7 +28,11 @@ const paged = (text) => (text.match(/Paged result \d\d/g) || []).sort();
 const varies = (r) => String(r.headers.get('vary') || '').split(/,\s*/).includes('Accept');
 const alice = ids.newId('user');
 // What the service logs, kept to check the one line each /index.md?q= gets.
-const capture = () => { const lines = []; return { lines, log: { ...silent, log: (line) => lines.push(String(line)) } }; };
+const capture = () => {
+    const kept = { lines: [], waiter: null };
+    kept.log = { ...silent, log: (line) => { kept.lines.push(String(line)); if (kept.waiter) { const w = kept.waiter; kept.waiter = null; w(); } } };
+    return kept;
+};
 const twinLines = (lines) => lines.filter((l) => l.startsWith('[twin] '));
 const logged = capture();
 
@@ -345,6 +349,34 @@ t('with SEARCH_NAMED_RESULT_TWINS=1 the named twin searches at its own address',
             '[twin] GET /index.md?q= 200: 20 results, more follow',
         ]);
         assert.ok(!onLog.lines.some((l) => /kestrel|osprey|zzqq|not-a-cursor/.test(l)), 'the words searched are not logged');
+
+        // A reader that gives up while the search is slow still leaves its one line (it left none: no 'finish').
+        onLog.lines.length = 0;
+        const run = on.searcher.run;
+        let release;
+        const gate = new Promise((resolve) => { release = resolve; });
+        let reached;
+        const searching = new Promise((resolve) => { reached = resolve; });
+        on.searcher.run = async (args) => { reached(); await gate; return run.call(on.searcher, args); };
+        let guard;
+        try {
+            const leaving = new AbortController();
+            const asked = fetch(on.base + '/index.md?q=manyosprey', { signal: leaving.signal }).catch((err) => err.name);
+            await searching;
+            const seen = new Promise((resolve) => { onLog.waiter = resolve; });
+            leaving.abort();
+            assert.strictEqual(await asked, 'AbortError');
+            await Promise.race([seen, new Promise((_, reject) => { guard = setTimeout(() => reject(new Error('no line for a twin whose reader left')), 5000); })]);
+        } finally {
+            clearTimeout(guard);
+            release();
+            on.searcher.run = run;
+        }
+        assert.strictEqual((await fetch(on.base + '/index.md?q=zzqqxxnothing')).status, 200);
+        assert.deepStrictEqual(twinLines(onLog.lines), [
+            '[twin] GET /index.md?q= closed: the reader left before the answer',
+            '[twin] GET /index.md?q= 200: 0 results',
+        ], 'one line for the reader that left, none more when its search ends, and the next twin as before');
     } finally {
         await on.stop();
     }

@@ -681,12 +681,21 @@ const twinSearch = new AsyncLocalStorage();
  *  (`ov-debug logs search --grep index.md`): its status and result count, never the words searched or who asked. */
 function namedTwinLog(req, res, log) {
     const found = { results: null, more: false };
+    let logged = false;
+    const line = (what) => {
+        if (logged) return;
+        logged = true;
+        log.log(`[twin] ${req.method} /index.md?q= ${what}`);
+    };
     res.once('finish', () => {
         const what = res.statusCode === 302 ? `to ${String(res.getHeader('Location') || '').split('?')[0]}?… (SEARCH_NAMED_RESULT_TWINS is off)`
             : res.statusCode === 400 ? 'refused' : res.statusCode >= 500 ? 'not answered'
                 : found.results === null ? 'no search' : `${found.results} result${found.results === 1 ? '' : 's'}${found.more ? ', more follow' : ''}`;
-        log.log(`[twin] ${req.method} /index.md?q= ${res.statusCode}: ${what}`);
+        line(`${res.statusCode}: ${what}`);
     });
+    // A reader that leaves before the answer (a slow search, its own timeout) never gets 'finish': without this line such a
+    // twin left no trace at all, and the operator's check read as if nothing had asked.
+    res.once('close', () => { if (!res.writableFinished) line('closed: the reader left before the answer'); });
     return found;
 }
 
