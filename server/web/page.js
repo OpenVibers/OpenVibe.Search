@@ -13,6 +13,7 @@
  * Search answers are no-store (a document that leaves the index leaves this page at once) and result
  * pages are noindex. Clients that do not ask for HTML get the plain-text route index at /.
  */
+const { AsyncLocalStorage } = require('async_hooks');
 const express = require('express');
 const ovServe = require('openvibe-shared/serve');
 const seo = require('openvibe-shared/seo');
@@ -672,7 +673,24 @@ function resultTwin(res) {
     res.setHeader('X-Robots-Tag', 'noindex, nofollow');
 }
 
-function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network', newestPublic = null, releasedAt = null, owners = DEFAULT_EVENT_OWNERS, frontData = null, saved = null, namedResultTwins = false }) {
+// A named result twin (/index.md?q=…) is answered by the agent layer, which renders the search page in-process; the
+// page records how many results it found here, so the twin's one log line can say so (see namedTwinLog below).
+const twinSearch = new AsyncLocalStorage();
+
+/** One line for each /index.md?q= answered, so an operator can check after SEARCH_NAMED_RESULT_TWINS=1 that it searches
+ *  (`ov-debug logs search --grep index.md`): its status and result count, never the words searched or who asked. */
+function namedTwinLog(req, res, log) {
+    const found = { results: null, more: false };
+    res.once('finish', () => {
+        const what = res.statusCode === 302 ? `to ${String(res.getHeader('Location') || '').split('?')[0]}?… (SEARCH_NAMED_RESULT_TWINS is off)`
+            : res.statusCode === 400 ? 'refused' : res.statusCode >= 500 ? 'not answered'
+                : found.results === null ? 'no search' : `${found.results} result${found.results === 1 ? '' : 's'}${found.more ? ', more follow' : ''}`;
+        log.log(`[twin] ${req.method} /index.md?q= ${res.statusCode}: ${what}`);
+    });
+    return found;
+}
+
+function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network', newestPublic = null, releasedAt = null, owners = DEFAULT_EVENT_OWNERS, frontData = null, saved = null, namedResultTwins = false, log = console }) {
     const origin = String(baseUrl).replace(/\/+$/, '');
     const router = express.Router();
     // Markdown twin requests and the agent manifest/MCP card go to openvibe-shared/agent-layer, mounted after this
@@ -697,6 +715,7 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
         if (read && page === '/' && searchOf(req.query).results) {
             // /index.md?q= searches only once the vhost gives the .md location the page's limit (deploy/nginx,
             // SEARCH_NAMED_RESULT_TWINS=1); until then it is the same twin at the address nginx already limits.
+            const found = p === '/index.md' ? namedTwinLog(req, res, log) : null;
             if (p === '/index.md' && !namedResultTwins) {
                 const u = new URLSearchParams(raw);
                 u.delete('format');
@@ -706,6 +725,7 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
                 return res.redirect(302, `/?${u.toString()}`);
             }
             resultTwin(res);
+            if (found) return twinSearch.run(found, () => next('router'));
         }
         return next('router');
     });
@@ -817,6 +837,8 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
         if (searching) {
             try {
                 const out = await searcher.run({ text: q, query: { ...(owner ? { owner } : {}), ...(type ? { type } : {}) }, viewer: viewer || ANONYMOUS, cursor });
+                const found = twinSearch.getStore();
+                if (found) { found.results = out.results.length; found.more = Boolean(out.next_cursor); }
                 // An empty page is the end only without a next cursor: with one, more matches follow behind the link.
                 const empty = out.next_cursor ? 'Nothing new on this page. More results follow.'
                     : cursor ? 'No more results.'
