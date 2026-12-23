@@ -9,7 +9,11 @@
  *                             nothing; a visitor counts at most 20 searches a minute.
  *   GET  /api/v1/trending     ?site=&limit= (1..20): the rising searches, the site's first and the network's after them.
  *                             Public and cached (five minutes here, a minute in browsers).
- *   GET  /api/v1/trending/stats ?days= (1..7): searches by day and by site, and the top searches, for OpenVibe.Report.
+ *   GET  /api/v1/trending/stats ?days= (1..7): searches by day and by site, and the top searches, for OpenVibe.Report;
+ *                             and `coverage`: every live product site (the services manifests with a site) with the
+ *                             searches its boxes counted, so the ones whose boxes counted nothing ("silent": no box,
+ *                             a box that sends no beacon, or nobody searched) can be checked. Null when the manifests
+ *                             could not be read: unknown, never "every product counts".
  *
  * Until enough people search, a site's box still has something to offer: the list is filled with the titles of the
  * site's own public pages (the newest 200, shuffled by the hour), marked `suggested: true`, under the same rules as
@@ -56,7 +60,21 @@ function siteSet(contracts) {
     return out;
 }
 
-function createTrending({ db, now = () => Date.now(), sites = new Set(), log = console }) {
+/** The live product sites (a manifest with a site, its domains and a live public exposure): who should have search boxes. */
+function productSites(contracts) {
+    const out = [];
+    try {
+        const m = contracts.services.manifests;
+        for (const s of Array.isArray(m) ? m : Object.values(m || {})) {
+            const domains = (s.domains || []).map((d) => String(d).toLowerCase()).filter(Boolean);
+            if (!s.site || !domains.length || !s.exposure || s.exposure.state !== 'live') continue;
+            out.push({ product: String(s.id), name: String(s.site.name || s.name || s.id), domains });
+        }
+    } catch { /* unknown: stats say coverage null */ }
+    return out;
+}
+
+function createTrending({ db, now = () => Date.now(), sites = new Set(), products = [], log = console }) {
     const st = {
         salt: db.prepare('SELECT salt FROM search_trend_salts WHERE day = ?'),
         putSalt: db.prepare('INSERT INTO search_trend_salts (day, salt) VALUES (?, ?) ON CONFLICT (day) DO NOTHING'),
@@ -71,6 +89,7 @@ function createTrending({ db, now = () => Date.now(), sites = new Set(), log = c
             GROUP BY t.query`),
         byDay: db.prepare('SELECT floor(hour / 24) AS day, sum(count) AS n FROM search_trends WHERE hour >= ? GROUP BY 1 ORDER BY 1'),
         bySite: db.prepare('SELECT site, sum(count) AS n FROM search_trends WHERE hour >= ? GROUP BY site ORDER BY 2 DESC LIMIT 40'),
+        everySite: db.prepare('SELECT site, sum(count) AS n FROM search_trends WHERE hour >= ? GROUP BY site'),
         pruneTrends: db.prepare('DELETE FROM search_trends WHERE hour < ?'),
         pruneVisitors: db.prepare('DELETE FROM search_trend_visitors WHERE day < ?'),
         pruneSalts: db.prepare('DELETE FROM search_trend_salts WHERE day < ?'),
@@ -188,14 +207,25 @@ function createTrending({ db, now = () => Date.now(), sites = new Set(), log = c
     async function stats({ days = 7 } = {}) {
         const d = Math.max(1, Math.min(7, Number(days) || 7));
         const from = Math.floor(now() / HOUR) - d * 24;
-        const [byDay, bySite, top] = await Promise.all([st.byDay.all(from), st.bySite.all(from), rising('', 20)]);
+        const [byDay, bySite, top, every] = await Promise.all([st.byDay.all(from), st.bySite.all(from), rising('', 20), st.everySite.all(from)]);
         return {
             days: d,
             by_day: byDay.map((r) => ({ day: new Date(Number(r.day) * DAY).toISOString().slice(0, 10), searches: Number(r.n) })),
             by_site: bySite.map((r) => ({ site: r.site, searches: Number(r.n) })),
             top,
+            coverage: coverage(every),
             updated_at: new Date(now()).toISOString(),
         };
+    }
+
+    /** Every live product with the searches its boxes counted (all of its domains), silent ones first. */
+    function coverage(rows) {
+        if (!products.length) return null;
+        const bySite = new Map(rows.map((r) => [r.site, Number(r.n) || 0]));
+        const list = products.map((p) => ({ ...p, domains: [...p.domains], searches: p.domains.reduce((n, d) => n + (bySite.get(d) || 0), 0) }))
+            .sort((a, b) => a.searches - b.searches || a.product.localeCompare(b.product));
+        const silent = list.filter((p) => p.searches === 0).map((p) => p.product);
+        return { products: list.length, counting: list.length - silent.length, silent, by_product: list };
     }
 
     async function prune() {
@@ -240,4 +270,4 @@ function trendingRouter({ trending, express }) {
     return r;
 }
 
-module.exports = { createTrending, trendingRouter, normalize, siteSet, MIN_VISITORS };
+module.exports = { createTrending, trendingRouter, normalize, siteSet, productSites, MIN_VISITORS };

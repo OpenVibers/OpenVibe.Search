@@ -5,12 +5,15 @@
 //     count nothing; a visitor counts at most 20 a minute; the beacon always answers 204;
 //   - a query trends only once 5 distinct visitors searched it; the rising ones lead; a site's own come first, the
 //     network's fill the rest; the list and the stats answer any origin;
+//   - the stats' coverage lists every live product site with what its boxes counted (every domain of the product, past the
+//     top 40 sites), the silent ones by name; an unreadable product list is null, never "every product counts";
 //   - counts go after 8 days, visitors after 2.
 //
 //   node test/trending.test.js
 const assert = require('assert');
 const { boot, request } = require('./helpers');
-const { normalize } = require('../server/trending');
+const { normalize, productSites, createTrending } = require('../server/trending');
+const contracts = require('openvibe-contracts');
 
 const T0 = Date.UTC(2026, 10, 15, 21, 30);
 
@@ -80,6 +83,30 @@ const T0 = Date.UTC(2026, 10, 15, 21, 30);
         assert.strictEqual(s.status, 200);
         assert.ok(s.body.by_site.some((x) => x.site === 'openvibe.exchange') && s.body.by_site.some((x) => x.site === 'openvibe.live'));
         assert.ok(s.body.by_day.length >= 1 && s.body.top.length === 2);
+        // Coverage: which live products' search boxes counted searches (plan 211). Deals counted none yet.
+        const products = productSites(contracts);
+        assert.ok(products.length > 40 && products.every((p) => p.domains.length), 'the live product sites, from the manifests');
+        assert.ok(!products.some((p) => p.product === 'contracts' || p.product === 'billing'), 'a library or a staff console has no product site');
+        const cov = s.body.coverage;
+        assert.strictEqual(cov.products, products.length);
+        const of = (id) => cov.by_product.find((p) => p.product === id);
+        assert.strictEqual(of('exchange').searches, 28, 'six of "synthesizers", two drum machines, the email is not counted, twenty busy');
+        assert.strictEqual(of('live').searches, 6);
+        assert.ok(cov.silent.includes('deals') && !cov.silent.includes('exchange') && cov.counting === 2, 'Deals has counted nothing');
+        assert.strictEqual(cov.by_product[0].searches, 0, 'silent ones first');
+        // Chat's second domain counts for Chat (its www. too); then one search from every product's box: none is silent,
+        // even past the 40 sites by_site shows.
+        await beacon('a room for synths', { origin: 'https://www.openvibe.party', ua: 'chat-1' });
+        let n = 0;
+        for (const p of products) if (p.product !== 'chat') await beacon('where to start', { origin: `https://${p.domains[p.domains.length - 1]}`, ua: `box-${n++}` });
+        const full = (await request(h.base, 'GET', '/api/v1/trending/stats?days=7')).body;
+        assert.deepStrictEqual(full.coverage.silent, [], 'every product counted');
+        assert.strictEqual(full.coverage.by_product.find((p) => p.product === 'chat').searches, 1, 'openvibe.party is Chat');
+        assert.ok(full.by_site.length <= 40 && full.coverage.counting === products.length);
+        // An unreadable product list is unknown, never "every product counts".
+        assert.deepStrictEqual(productSites({}), []);
+        assert.strictEqual((await createTrending({ db: h.db, now: () => clock }).stats()).coverage, null);
+
         // No visitor or address anywhere in the database's trend rows.
         const vis = await h.db.prepare('SELECT visitor FROM search_trend_visitors LIMIT 1').get();
         assert.match(vis.visitor, /^[0-9a-f]{24}$/, 'a visitor is a salted hash, never an address');
@@ -94,5 +121,5 @@ const T0 = Date.UTC(2026, 10, 15, 21, 30);
     } finally {
         await h.stop();
     }
-    console.log('trending: beacons counted by site (JSON and text), personal, explicit, unknown, DNT and GPC refused, 20 a minute; trends at 5 people, the site first; stats; pruned');
+    console.log('trending: beacons counted by site (JSON and text), personal, explicit, unknown, DNT and GPC refused, 20 a minute; trends at 5 people, the site first; stats with product coverage; pruned');
 })().catch((err) => { console.error(err); process.exit(1); });
