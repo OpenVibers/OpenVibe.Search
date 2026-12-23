@@ -131,6 +131,19 @@ t('two calls at once: a duplicate reconcile retires once, a revision sent meanwh
     assert.strictEqual(feed.filter((x) => x.id === 'e2').length, 1);
 });
 
+t('a dry_run that is not a boolean is refused, never run for real', async () => {
+    await seed('g', ['1', '2', '3']);
+    clock += 1000;
+    for (const dry of ['true', 'yes', 1, 0, null, {}]) {
+        const r = await reconcile({ type: 'page', as_of: iso(clock), after_id: 'g', through_id: 'g9', ids: ['g1'], dry_run: dry });
+        assert.strictEqual(r.status, 422, `dry_run ${JSON.stringify(dry)}: ${JSON.stringify(r.body)}`);
+        assert.strictEqual(r.body.code, 'search.bad_reconcile');
+    }
+    assert.deepStrictEqual(await hits('gword'), ['g1', 'g2', 'g3'], 'no call retired anything');
+    const real = await reconcile({ type: 'page', as_of: iso(clock), after_id: 'g', through_id: 'g9', ids: ['g1'], dry_run: false });
+    assert.deepStrictEqual(real.body.retired.map((x) => x.id), ['g2', 'g3'], 'dry_run false is a real run');
+});
+
 t('a store failure is a 500, never an empty success', async () => {
     const real = svc.store.reconcileRange;
     svc.store.reconcileRange = async () => { throw new Error('database down'); };

@@ -142,6 +142,8 @@ function documentsRouter({ store, auth, db, outbox, purges, limits, now = () => 
             if (!Number.isInteger(b.max_retire) || b.max_retire < 1 || b.max_retire > RECONCILE_RETIRE_MAX) return bad(`max_retire must be 1 to ${RECONCILE_RETIRE_MAX}`);
             maxRetire = b.max_retire;
         }
+        // A caller asking for a report must never get a removal: anything but a boolean is refused, not read as false.
+        if (b.dry_run !== undefined && typeof b.dry_run !== 'boolean') return bad('dry_run must be true or false');
         const dryRun = b.dry_run === true;
         if (!keep.length && after === null && through === null && !dryRun) {
             return http.sendProblem(res, 409, 'search.reconcile_empty', {
