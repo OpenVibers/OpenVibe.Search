@@ -93,6 +93,7 @@ const TEXT_INDEX = [
     'PUT    /api/v1/documents/:owner/:type/:id                     index (owner, search.document.write)',
     'DELETE /api/v1/documents/:owner/:type/:id?revision=           tombstone (owner)',
     'GET    /api/v1/owners/:owner/documents                        reconciliation (owner)',
+    'POST   /api/v1/owners/:owner/reconcile                        retire what the owner no longer lists (owner)',
     'GET    /api/v1/owners/:owner/removals?after=                  removal feed for caches and sitemaps (owner)',
     'POST   /internal/events                                       OpenVibe.Events delivery (signed, host-local)',
     'GET    /api/health, /api/ready, /release.json',

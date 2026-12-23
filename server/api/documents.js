@@ -7,6 +7,9 @@
  *   DELETE /api/v1/documents/:owner/:type/:id?revision=  tombstone
  *   GET    /api/v1/owners/:owner/documents?type=&after=&limit=
  *                                                        reconciliation: (type, id, revision, deleted, hash)
+ *   POST   /api/v1/owners/:owner/reconcile              retire live documents in an id range the owner no
+ *                                                        longer lists { type, as_of, after_id, through_id, ids,
+ *                                                        max_retire, dry_run }
  *   GET    /api/v1/owners/:owner/documents/:type/:id    the stored document + effective indexability
  *   GET    /api/v1/owners/:owner/rejections?after=      index-document events Search refused
  *   GET    /api/v1/owners/:owner/removals?after=&limit= documents that left results or public
@@ -21,6 +24,10 @@ const { CAPS } = require('../auth');
 const OWNER_RE = /^[a-z][a-z0-9-]{1,39}$/;
 const TYPE_RE = /^[a-z][a-z0-9_]{1,39}$/;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:~-]{0,127}$/;
+// POST /api/v1/owners/:owner/reconcile: ids per chunk, and how many one chunk may retire (default and most).
+const RECONCILE_IDS_MAX = 1000;
+const RECONCILE_RETIRE_DEFAULT = 100;
+const RECONCILE_RETIRE_MAX = 500;
 
 function validIdentity(p) {
     return OWNER_RE.test(p.owner) && TYPE_RE.test(p.type) && (p.id === undefined || ID_RE.test(p.id));
@@ -42,7 +49,7 @@ function outcomeResponse(res, ctx, r) {
     return res.json(r);
 }
 
-function documentsRouter({ store, auth, db, outbox, purges, limits }) {
+function documentsRouter({ store, auth, db, outbox, purges, limits, now = () => Date.now() }) {
     const router = express.Router();
     const guard = auth.requireCap(CAPS.write);
     // Per-actor limits (server/actor-limits.js), by service principal; reconciliation reads take the
@@ -104,6 +111,57 @@ function documentsRouter({ store, auth, db, outbox, purges, limits }) {
         const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 500, 1), 1000);
         res.json({ owner: req.params.owner, ...await store.ownerPage(req.params.owner, { type, after, limit }) });
     });
+
+    // Retire what the owner no longer has, one id range of one type at a time (store.reconcileRange). The owner walks
+    // its catalog in id order (byte order) and sends each chunk's ids with the chunk's bounds; Search tombstones the
+    // live documents in those bounds that the chunk does not list. Guards, so an outage is never a blanket removal:
+    // an empty list for a whole type is refused, more than max_retire refuses the chunk, a document indexed after
+    // as_of stays, and dry_run only reports.
+    router.post('/api/v1/owners/:owner/reconcile', guard, limits('search.owner.reconcile', index), async (req, res, next) => { try {
+        const ctx = req.ov;
+        if (!ownerCheck(req, res)) return;
+        const b = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+        const bad = (detail) => http.sendProblem(res, 422, 'search.bad_reconcile', { detail, ctx });
+        if (typeof b.type !== 'string' || !TYPE_RE.test(b.type)) return bad('type is required and must be a document type');
+        const bound = (v) => (v === undefined || v === null ? null : v);
+        const after = bound(b.after_id);
+        const through = bound(b.through_id);
+        for (const v of [after, through]) if (v !== null && (typeof v !== 'string' || !ID_RE.test(v))) return bad('after_id and through_id must be document ids');
+        if (after !== null && through !== null && after >= through) return bad('after_id must sort before through_id');
+        if (!Array.isArray(b.ids) || b.ids.length > RECONCILE_IDS_MAX) return bad(`ids must be a list of at most ${RECONCILE_IDS_MAX} document ids`);
+        const keep = [...new Set(b.ids)];
+        for (const id of keep) {
+            if (typeof id !== 'string' || !ID_RE.test(id)) return bad('every id must be a document id');
+            if ((after !== null && id <= after) || (through !== null && id > through)) return bad(`id ${id} is outside (after_id, through_id]`);
+        }
+        const asOf = typeof b.as_of === 'string' ? Date.parse(b.as_of) : NaN;
+        if (!Number.isFinite(asOf)) return bad('as_of is required: the time the catalog read began (ISO 8601)');
+        if (asOf > now()) return bad('as_of is in the future');
+        let maxRetire = RECONCILE_RETIRE_DEFAULT;
+        if (b.max_retire !== undefined) {
+            if (!Number.isInteger(b.max_retire) || b.max_retire < 1 || b.max_retire > RECONCILE_RETIRE_MAX) return bad(`max_retire must be 1 to ${RECONCILE_RETIRE_MAX}`);
+            maxRetire = b.max_retire;
+        }
+        const dryRun = b.dry_run === true;
+        if (!keep.length && after === null && through === null && !dryRun) {
+            return http.sendProblem(res, 409, 'search.reconcile_empty', {
+                detail: 'an empty list for a whole type looks like a source outage, so nothing was retired; delete documents one by one, or send bounds', ctx,
+            });
+        }
+        const r = await store.reconcileRange(req.params.owner, b.type, { after, through, keep, asOf, maxRetire, dryRun, traceId: ctx.traceId });
+        if (r.refused) {
+            return http.sendProblem(res, 409, 'search.reconcile_too_many', {
+                detail: `${r.would_retire} document(s) would be retired, more than max_retire ${maxRetire}; nothing was retired`, ctx,
+                extra: { would_retire: r.would_retire, max_retire: maxRetire },
+            });
+        }
+        if (r.retired.length && !dryRun) outbox.kick().catch(() => {});
+        res.json({
+            owner: req.params.owner, type: b.type, after_id: after, through_id: through, as_of: new Date(asOf).toISOString(),
+            dry_run: dryRun, listed: keep.length, kept: r.kept, newer: r.newer,
+            retired: r.retired, ...(dryRun ? { would_retire: r.would_retire } : {}), missing: r.missing,
+        });
+    } catch (err) { return next(err); } });
 
     router.get('/api/v1/owners/:owner/documents/:type/:id', guard, limits('search.owner.document'), async (req, res) => {
         const ctx = req.ov;

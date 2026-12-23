@@ -108,7 +108,7 @@ function createApp({ config, db, store, engine, auth, outbox, purges, purger, sa
     const trending = createTrending({ db, now: clock, sites: siteSet(require('openvibe-contracts')), log });
     app.locals.trending = trending;
     app.use(trendingRouter({ trending, express }));
-    app.use(documentsRouter({ store, auth, db, outbox, purges, limits }));
+    app.use(documentsRouter({ store, auth, db, outbox, purges, limits, now: clock }));
     app.use(queryRouter({ config, store, engine, auth, searcher, limits }));
     app.use(fabricRouter({ fabric, auth, limits }));
     // Code search over the hosted sources, and the owner console that switches them (server/code).
