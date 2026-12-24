@@ -12,7 +12,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const { ids } = require('openvibe-contracts');
-const { boot, request, userToken, doc, suite } = require('./helpers');
+const { boot, request, userToken, doc, suite, silent } = require('./helpers');
 
 const t = suite('twin-negotiation');
 let svc;
@@ -27,9 +27,17 @@ const titleOf = (html) => (/<title>([^<]*)<\/title>/.exec(html) || [])[1];
 const paged = (text) => (text.match(/Paged result \d\d/g) || []).sort();
 const varies = (r) => String(r.headers.get('vary') || '').split(/,\s*/).includes('Accept');
 const alice = ids.newId('user');
+// What the service logs, kept to check the one line each /index.md?q= gets.
+const capture = () => {
+    const kept = { lines: [], waiter: null };
+    kept.log = { ...silent, log: (line) => { kept.lines.push(String(line)); if (kept.waiter) { const w = kept.waiter; kept.waiter = null; w(); } } };
+    return kept;
+};
+const twinLines = (lines) => lines.filter((l) => l.startsWith('[twin] '));
+const logged = capture();
 
 t('boot', async () => {
-    svc = await boot();
+    svc = await boot({ log: logged.log });
     await svc.store.apply(doc({ id: 'neg-pub', title: 'Negotiated kestrel', canonical_url: 'https://openvibe.wiki/p/kestrel' }));
     await svc.saved.save(alice, { name: 'Private zebra watch', q: 'zebra', filters: { owner: 'wiki', facets: [] } });
     // More than one page (20 a page) of one search, to page through.
@@ -298,6 +306,11 @@ t('/index.md?q= searches there only with SEARCH_NAMED_RESULT_TWINS=1; until then
         assert.strictEqual(r.headers.get('cache-control'), 'no-store', p);
         assert.strictEqual(r.headers.get('x-robots-tag'), 'noindex, nofollow', p);
     }
+    // The operator's check (ov-debug logs search --grep index.md) says the switch is off, and never what was searched.
+    const lines = twinLines(logged.lines).filter((l) => l.includes('302'));
+    assert.ok(lines.length >= 3, 'each redirected named twin is logged');
+    for (const l of lines) assert.match(l, /^\[twin\] (GET|HEAD) \/index\.md\?q= 302: to \/\?… \(SEARCH_NAMED_RESULT_TWINS is off\)$/);
+    assert.ok(!logged.lines.some((l) => l.includes('kestrel')), 'the words searched are not logged');
     assert.strictEqual((await manual('/index.md')).status, 200, 'the front page twin is where it was');
     assert.strictEqual((await manual('/updates.md?q=kestrel')).status, 200, '/updates has no search');
 });
@@ -305,7 +318,8 @@ t('/index.md?q= searches there only with SEARCH_NAMED_RESULT_TWINS=1; until then
 t('shutdown', async () => { await svc.stop(); });
 
 t('with SEARCH_NAMED_RESULT_TWINS=1 the named twin searches at its own address', async () => {
-    const on = await boot({ env: { SEARCH_NAMED_RESULT_TWINS: '1' } });
+    const onLog = capture();
+    const on = await boot({ env: { SEARCH_NAMED_RESULT_TWINS: '1' }, log: onLog.log });
     try {
         await on.store.apply(doc({ id: 'named-pub', title: 'Named kestrel', canonical_url: 'https://openvibe.wiki/p/named' }));
         for (const p of ['/index.md?q=kestrel', '/index.md?q[]=kestrel&format=markdown&format=markdown']) {
@@ -319,6 +333,50 @@ t('with SEARCH_NAMED_RESULT_TWINS=1 the named twin searches at its own address',
         const bad = await fetch(on.base + '/index.md?cursor[]=not-a-cursor', { redirect: 'manual' });
         assert.strictEqual(bad.status, 400, 'a cursor alone is a refused search at the named twin too');
         assert.strictEqual(bad.headers.get('x-robots-tag'), 'noindex, nofollow');
+        // One line for each, with how many results it found: what an operator checks once the switch is on.
+        for (let i = 1; i <= 21; i++) {
+            await on.store.apply(doc({ id: `many-${i}`, title: `Many osprey ${i}`, summary: 'manyosprey', body: 'manyosprey', canonical_url: `https://openvibe.wiki/p/many-${i}` }));
+        }
+        assert.strictEqual((await fetch(on.base + '/index.md?q=zzqqxxnothing')).status, 200);
+        assert.strictEqual((await fetch(on.base + '/index.md?q=manyosprey')).status, 200);
+        await fetch(on.base + '/?q=kestrel&format=markdown');
+        await fetch(on.base + '/index.md');
+        assert.deepStrictEqual(twinLines(onLog.lines), [
+            '[twin] GET /index.md?q= 200: 1 result',
+            '[twin] GET /index.md?q= 200: 1 result',
+            '[twin] GET /index.md?q= 400: refused',
+            '[twin] GET /index.md?q= 200: 0 results',
+            '[twin] GET /index.md?q= 200: 20 results, more follow',
+        ]);
+        assert.ok(!onLog.lines.some((l) => /kestrel|osprey|zzqq|not-a-cursor/.test(l)), 'the words searched are not logged');
+
+        // A reader that gives up while the search is slow still leaves its one line (it left none: no 'finish').
+        onLog.lines.length = 0;
+        const run = on.searcher.run;
+        let release;
+        const gate = new Promise((resolve) => { release = resolve; });
+        let reached;
+        const searching = new Promise((resolve) => { reached = resolve; });
+        on.searcher.run = async (args) => { reached(); await gate; return run.call(on.searcher, args); };
+        let guard;
+        try {
+            const leaving = new AbortController();
+            const asked = fetch(on.base + '/index.md?q=manyosprey', { signal: leaving.signal }).catch((err) => err.name);
+            await searching;
+            const seen = new Promise((resolve) => { onLog.waiter = resolve; });
+            leaving.abort();
+            assert.strictEqual(await asked, 'AbortError');
+            await Promise.race([seen, new Promise((_, reject) => { guard = setTimeout(() => reject(new Error('no line for a twin whose reader left')), 5000); })]);
+        } finally {
+            clearTimeout(guard);
+            release();
+            on.searcher.run = run;
+        }
+        assert.strictEqual((await fetch(on.base + '/index.md?q=zzqqxxnothing')).status, 200);
+        assert.deepStrictEqual(twinLines(onLog.lines), [
+            '[twin] GET /index.md?q= closed: the reader left before the answer',
+            '[twin] GET /index.md?q= 200: 0 results',
+        ], 'one line for the reader that left, none more when its search ends, and the next twin as before');
     } finally {
         await on.stop();
     }
