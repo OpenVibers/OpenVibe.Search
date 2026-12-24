@@ -112,9 +112,10 @@ route('get', '/trending', {
 });
 route('get', '/trending/stats', {
     operationId: 'trendingStats', summary: 'Searches by day and site, and the top searches (OpenVibe.Report)', tags: ['trending'], security: ANONYMOUS,
-    description: 'Visible to any origin; aggregates only, no visitor and no person.',
+    description: 'Visible to any origin; aggregates only, no visitor and no person. coverage lists every live product site with the searches its boxes counted, silent ones first (no box, a box that sends no beacon, or nobody searched); null when the product list could not be read.',
     parameters: [query('days', integer({ minimum: 1, maximum: 7 }))],
-    responses: { 200: json('Search statistics', { type: 'object', properties: { days: integer(), by_day: arrayOf({ type: 'object' }), by_site: arrayOf({ type: 'object' }), top: arrayOf({ type: 'object' }) } }), ...errors([429]) },
+    responses: { 200: json('Search statistics', { type: 'object', properties: { days: integer(), by_day: arrayOf({ type: 'object' }), by_site: arrayOf({ type: 'object' }), top: arrayOf({ type: 'object' }),
+        coverage: { type: 'object', nullable: true, properties: { products: integer(), counting: integer(), silent: arrayOf(str()), by_product: arrayOf({ type: 'object', properties: { product: str(), name: str(), domains: arrayOf(str()), searches: integer() } }) } } } }), ...errors([429]) },
 });
 
 // ── Search Fabric ────────────────────────────────────────────────────────────────────────────
