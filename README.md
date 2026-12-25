@@ -565,7 +565,7 @@ repository's own vhost serves it.
 Part of the [OpenVibe network](https://openvibe.network). Built in the open by [OpenVibers](https://github.com/OpenVibers).
 
 <!-- versions:start -->
-- openvibe-contracts: v0.497.0
+- openvibe-contracts: v0.498.0
 - openvibe-sdk: v0.246.0
 - openvibe-shared: v4.519.0
 <!-- versions:end -->
