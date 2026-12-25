@@ -19,7 +19,7 @@ const { createFabric } = require('./fabric');
 const { createBindings } = require('./fabric/bindings');
 const { createFrontData } = require('./web/front-data');
 const { savedRouter } = require('./api/saved');
-const { createTrending, trendingRouter, siteSet } = require('./trending');
+const { createTrending, trendingRouter, siteSet, productSites } = require('./trending');
 const { pageRouter } = require('./web/page');
 const { createAgentPages, TwinError } = require('./web/agent-pages');
 const { webhookRouter } = require('./api/webhook');
@@ -105,7 +105,7 @@ function createApp({ config, db, store, engine, auth, outbox, purges, purger, sa
     app.locals.queryCache = queryCache;
     app.locals.fabric = fabric;
     // Trending searches (§AD.13 (1)): every search box's beacon, the trending list and Report's stats.
-    const trending = createTrending({ db, now: clock, sites: siteSet(require('openvibe-contracts')), log });
+    const trending = createTrending({ db, now: clock, sites: siteSet(require('openvibe-contracts')), products: productSites(require('openvibe-contracts')), log });
     app.locals.trending = trending;
     app.use(trendingRouter({ trending, express }));
     app.use(documentsRouter({ store, auth, db, outbox, purges, limits, now: clock }));
@@ -123,7 +123,7 @@ function createApp({ config, db, store, engine, auth, outbox, purges, purger, sa
     // /sitemap.xml (whose lastmods come from the index and the deployed release, never from the clock).
     // The front page's numbers and shelves (server/web/front-data.js): read as an anonymous visitor, kept five minutes.
     const frontData = createFrontData({ store, searcher, log });
-    const webPages = pageRouter({ searcher, auth, baseUrl: config.baseUrl, newestPublic: () => store.newestPublic(), releasedAt: release.full().released_at, owners: config.events.owners, frontData, saved, namedResultTwins: config.twins.namedResults });
+    const webPages = pageRouter({ searcher, auth, baseUrl: config.baseUrl, newestPublic: () => store.newestPublic(), releasedAt: release.full().released_at, owners: config.events.owners, frontData, saved, namedResultTwins: config.twins.namedResults, log });
     app.use(webPages);
     // RFC 9728: the protected-resource metadata for the MCP endpoint (server/protected-resource.js). The document a
     // client reads to learn that openvibe.network signs the tokens /mcp accepts, and the URL the 401 challenge names.
