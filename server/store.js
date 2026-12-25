@@ -57,6 +57,9 @@ function createStore({ db, engine, outbox, purges = null, now = () => Date.now()
               AND NOT (id = ANY(@keep::text[])) ORDER BY id LIMIT @limit`),
         rangeListedLive: db.prepare(`SELECT id FROM documents WHERE owner = @owner AND type = @type AND deleted = 0
             AND id = ANY(@keep::text[])`),
+        // The row a reconcile is about to retire, locked until the transaction ends: a concurrent reconcile or revision
+        // of it waits, and this re-read returns the version committed meanwhile (READ COMMITTED), never a stale one.
+        lockRow: db.prepare('SELECT * FROM documents WHERE owner = ? AND type = ? AND id = ? FOR UPDATE'),
     };
 
     function rowValues(doc, hash, { via, eventId }) {
@@ -231,7 +234,8 @@ function createStore({ db, engine, outbox, purges = null, now = () => Date.now()
      *   - a document indexed after `asOf` (the moment the owner began reading its catalog) is newer than the list
      *     and stays;
      *   - more than `maxRetire` to retire refuses the whole call and changes nothing (a half-read catalog);
-     *   - each tombstone re-reads the row first: one revised or retired meanwhile is left alone.
+     *   - each tombstone locks and re-reads the row first: one revised or retired meanwhile, even by a reconcile running
+     *     at the same moment, is left alone.
      * One transaction: either every retirement and its events commit, or none does.
      * → { refused: 'too_many', would_retire } | { retired: [{ id, revision }], newer, missing, kept }
      */
@@ -246,8 +250,9 @@ function createStore({ db, engine, outbox, purges = null, now = () => Date.now()
             if (dryRun) return { ...report, would_retire: due, retired: await list(DRY_RUN_LIST), dry_run: true };
             if (due > maxRetire) return { refused: 'too_many', would_retire: due, ...report };
             const retired = [];
+            // In id order, so two reconciles of overlapping ranges take the row locks in the same order.
             for (const r of await list(maxRetire)) {
-                const cur = await st.get.get(owner, type, r.id);
+                const cur = await st.lockRow.get(owner, type, r.id);
                 if (!cur || cur.deleted || Number(cur.revision) !== Number(r.revision) || Number(cur.indexed_at) > asOf) {
                     report.newer++;
                     continue;
