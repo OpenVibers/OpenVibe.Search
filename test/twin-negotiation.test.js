@@ -33,6 +33,8 @@ const capture = () => {
     kept.log = { ...silent, log: (line) => { kept.lines.push(String(line)); if (kept.waiter) { const w = kept.waiter; kept.waiter = null; w(); } } };
     return kept;
 };
+// The Markdown alternate a response's Link header names.
+const alternateOf = (r) => (/<([^>]+)>; rel="alternate"; type="text\/markdown"/.exec(String(r.headers.get('link') || '')) || [])[1];
 const twinLines = (lines) => lines.filter((l) => l.startsWith('[twin] '));
 const logged = capture();
 
@@ -315,6 +317,30 @@ t('/index.md?q= searches there only with SEARCH_NAMED_RESULT_TWINS=1; until then
     assert.strictEqual((await manual('/updates.md?q=kestrel')).status, 200, '/updates has no search');
 });
 
+t('with SEARCH_NAMED_RESULT_TWINS off a results page and its twin name the Markdown alternate that answers, not a redirect', async () => {
+    const asked = [['/?q=kestrel', { accept: 'text/html' }], ['/?q=kestrel&owner=wiki', { accept: 'text/html' }], ...spellings('q=kestrel').slice(1)];
+    for (const [p, headers] of asked) {
+        const r = await manual(p, headers);
+        assert.strictEqual(r.status, 200, p);
+        const alternate = alternateOf(r);
+        assert.ok(alternate, `${p} names its Markdown alternate`);
+        const to = new URL(alternate, svc.base);
+        assert.ok(!to.pathname.endsWith('.md'), `${p} does not name /index.md?q=, a 302 while the switch is off: ${alternate}`);
+        // Followed without redirects, as a reader counts it: the twin itself, the same document every spelling answers.
+        const twin = await manual(to.pathname + to.search);
+        assert.strictEqual(twin.status, 200, `${p}: its alternate ${alternate} answers`);
+        assert.match(twin.headers.get('content-type'), /^text\/markdown/, alternate);
+        assert.ok((await twin.text()).includes('Negotiated kestrel'), `${alternate} carries the results`);
+        assert.strictEqual(new URLSearchParams(to.search).get('q'), 'kestrel', `${alternate} keeps the search`);
+        // And the twin names itself again, so following it once more is no redirect either.
+        assert.strictEqual(alternateOf(twin), to.pathname + to.search, `${alternate} names itself`);
+    }
+    // The front page and /updates twins have no query and answer at their .md address: those names stay.
+    assert.strictEqual(new URL(alternateOf(await manual('/', { accept: 'text/html' })), svc.base).pathname, '/index.md');
+    assert.strictEqual(alternateOf(await manual('/', { accept: AGENT })), '/index.md');
+    assert.strictEqual(new URL(alternateOf(await manual('/updates', { accept: 'text/html' })), svc.base).pathname, '/updates.md');
+});
+
 t('shutdown', async () => { await svc.stop(); });
 
 t('with SEARCH_NAMED_RESULT_TWINS=1 the named twin searches at its own address', async () => {
@@ -329,6 +355,11 @@ t('with SEARCH_NAMED_RESULT_TWINS=1 the named twin searches at its own address',
             assert.strictEqual(r.headers.get('cache-control'), 'no-store', p);
             assert.strictEqual(r.headers.get('x-robots-tag'), 'noindex, nofollow', `${p} is kept out of search engines`);
             assert.ok((await r.text()).includes('Named kestrel'), `${p} carries the results`);
+        }
+        // With the switch on, /index.md?q= answers itself (above), so the page and every twin name it.
+        for (const [p, headers] of [['/?q=kestrel', { accept: 'text/html' }], ['/?q=kestrel&format=markdown', {}], ['/?q=kestrel', { accept: AGENT }]]) {
+            const r = await fetch(on.base + p, { headers, redirect: 'manual' });
+            assert.strictEqual(new URL(alternateOf(r), on.base).pathname + new URL(alternateOf(r), on.base).search, '/index.md?q=kestrel', p);
         }
         const bad = await fetch(on.base + '/index.md?cursor[]=not-a-cursor', { redirect: 'manual' });
         assert.strictEqual(bad.status, 400, 'a cursor alone is a refused search at the named twin too');
