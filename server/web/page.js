@@ -666,9 +666,22 @@ function searchOf(query) {
 // this response from here on becomes no-store. The front page's and /updates' twins keep theirs.
 // A result twin is also kept out of search engines, as the results page is: noindex, nofollow, on the twin and on a
 // refusal (400/503) of one. The front page's and /updates' twins carry no such header.
-function resultTwin(res) {
+// While SEARCH_NAMED_RESULT_TWINS is off, /index.md?q=… is only a 302 to /?q=…&format=markdown, so a results page and its
+// twin name that address as their Markdown alternate: a reader that follows the Link header lands on the twin itself, not
+// on a redirect (plan card 37, 12-24). The front page's /index.md has no query and answers 200, so it keeps its name.
+const NAMED_RESULT_ALTERNATE_RE = /<((?:https?:\/\/[^/>]+)?)\/index\.md\?([^>]+)>(; rel="alternate"; type="text\/markdown")/g;
+function answeringResultTwin(link) {
+    return String(link).replace(NAMED_RESULT_ALTERNATE_RE, (_m, host, search, rest) => `<${host}/?${search}&format=markdown>${rest}`);
+}
+
+function resultTwin(res, { namedResultTwins = false } = {}) {
     const set = res.setHeader.bind(res);
-    res.setHeader = (name, value) => set(name, /^cache-control$/i.test(String(name)) ? 'no-store' : value);
+    res.setHeader = (name, value) => {
+        if (/^cache-control$/i.test(String(name))) return set(name, 'no-store');
+        // The agent layer writes the twin's Link header after this router: the alternate it names is rewritten here.
+        if (!namedResultTwins && /^link$/i.test(String(name)) && value != null) return set(name, answeringResultTwin(value));
+        return set(name, value);
+    };
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Robots-Tag', 'noindex, nofollow');
 }
@@ -733,7 +746,7 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
                 res.setHeader('X-Robots-Tag', 'noindex, nofollow');
                 return res.redirect(302, `/?${u.toString()}`);
             }
-            resultTwin(res);
+            resultTwin(res, { namedResultTwins });
             if (found) return twinSearch.run(found, () => next('router'));
         }
         return next('router');
@@ -881,7 +894,8 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
         if (type) twinParams.set('type', type);
         if (cursor) twinParams.set('cursor', cursor);
         const twinCanonical = `${origin}/${twinParams.toString() ? `?${twinParams.toString()}` : ''}`;
-        res.setHeader('Link', described ? described.linkHeader : seo.linkHeaderTags(twinCanonical, `${origin}/llms.txt`).header);
+        const resultLinks = seo.linkHeaderTags(twinCanonical, `${origin}/llms.txt`).header;
+        res.setHeader('Link', described ? described.linkHeader : namedResultTwins ? resultLinks : answeringResultTwin(resultLinks));
         res.status(status).type('html').send(layout({ title: q ? `${q} · OpenVibe.Search` : isFront ? described.title : 'OpenVibe.Search', q, owner, type, body, noindex: searching, canonical: described ? described.url : `${origin}/`, jsonLd, described, front: isFront, compact: searching, after: isFront ? after : '', heroAside: isFront ? front.statList : '' }));
     });
 
