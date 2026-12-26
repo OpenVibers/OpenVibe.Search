@@ -484,6 +484,8 @@ ol.res > li { padding: 18px 0; }
 .r-site { font-weight: 650; color: var(--fg); }
 .r-kind::before, .r-vis::before { content: '·'; margin-right: 8px; }
 .r-src time { margin-left: auto; font-variant-numeric: tabular-nums; }
+.r-views { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.r-views:empty { display: none; }
 .r-vis { text-transform: capitalize; }
 ol.res a.t, ol.res span.t { display: block; margin-top: 8px; font-size: 1.0625rem; font-weight: 600; line-height: 1.35; color: color-mix(in srgb, var(--accent) 80%, var(--fg)); }
 ol.res .snip { margin-top: 4px; font-size: .9375rem; line-height: 1.5; color: color-mix(in srgb, var(--fg) 80%, var(--bg)); }
@@ -584,8 +586,12 @@ function resultsHtml(results) {
         const iso = r.published_at || r.updated_at || '';
         const date = shortDate(iso);
         const snip = snippetOf(r);
-        return `<li>
-<div class="r-src">${resultIcon(r.owner)}<span class="r-site">${esc(siteName(r.owner))}</span><span class="r-kind">${esc(kindOf(r.owner, r.type))}</span>${date ? `<time datetime="${esc(iso)}">${date}</time>` : ''}${r.visibility !== 'public' ? `<span class="r-vis">${esc(r.visibility)}</span>` : ''}</div>
+        // Wiki indexes the published page under its own stored id (not its title, slug or URL).
+        const wikiView = r.owner === 'wiki' && r.type === 'page' && r.visibility === 'public'
+            && typeof r.id === 'string' && r.id.trim() && r.id.length <= 200
+            ? `wiki:page:${r.id}` : null;
+        return `<li${wikiView ? ` data-ov-view="${esc(wikiView)}"` : ''}>
+<div class="r-src">${resultIcon(r.owner)}<span class="r-site">${esc(siteName(r.owner))}</span><span class="r-kind">${esc(kindOf(r.owner, r.type))}</span>${wikiView ? '<span class="r-views" data-ov-view-count></span>' : ''}${date ? `<time datetime="${esc(iso)}">${date}</time>` : ''}${r.visibility !== 'public' ? `<span class="r-vis">${esc(r.visibility)}</span>` : ''}</div>
 ${href ? `<a class="t" href="${esc(href)}">${title}</a>` : `<span class="t">${title}</span>`}
 ${snip ? `<p class="snip">${snip}</p>` : ''}</li>`;
     }).join('\n')}</ol>`;
