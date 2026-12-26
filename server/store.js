@@ -13,6 +13,9 @@
  */
 const { normalize, effectiveIndexability, exposureOf, facetPairs, EXPOSURE } = require('./document');
 
+/** A dry run lists at most this many of the documents it would retire (it counts them all). */
+const DRY_RUN_LIST = 500;
+
 const EXPOSURE_NAME = Object.fromEntries(Object.entries(EXPOSURE).map(([k, v]) => [v, k]));
 
 function createStore({ db, engine, outbox, purges = null, now = () => Date.now() }) {
@@ -42,6 +45,21 @@ function createStore({ db, engine, outbox, purges = null, now = () => Date.now()
         newestPublic: db.prepare(`SELECT MAX(NULLIF(sort_at, '')) AS lastmod FROM documents WHERE deleted = 0 AND exposure = 3`),
         coverage: db.prepare(`SELECT owner, type, COUNT(*) AS n FROM documents WHERE deleted = 0 AND exposure = 3 GROUP BY owner, type ORDER BY n DESC, owner, type`),
         indexedSince: db.prepare('SELECT COUNT(*) AS n FROM documents WHERE deleted = 0 AND exposure = 3 AND indexed_at > ?'),
+        // Reconciliation of one owner's id range (reconcileRange below): the live documents the owner did not list.
+        rangeUnlisted: db.prepare(`SELECT COUNT(*) FILTER (WHERE indexed_at <= @as_of)::int AS due,
+                COUNT(*) FILTER (WHERE indexed_at > @as_of)::int AS newer FROM documents
+            WHERE owner = @owner AND type = @type AND deleted = 0
+              AND (@after::text IS NULL OR id > @after) AND (@through::text IS NULL OR id <= @through)
+              AND NOT (id = ANY(@keep::text[]))`),
+        rangeDue: db.prepare(`SELECT id, revision FROM documents
+            WHERE owner = @owner AND type = @type AND deleted = 0 AND indexed_at <= @as_of
+              AND (@after::text IS NULL OR id > @after) AND (@through::text IS NULL OR id <= @through)
+              AND NOT (id = ANY(@keep::text[])) ORDER BY id LIMIT @limit`),
+        rangeListedLive: db.prepare(`SELECT id FROM documents WHERE owner = @owner AND type = @type AND deleted = 0
+            AND id = ANY(@keep::text[])`),
+        // The row a reconcile is about to retire, locked until the transaction ends: a concurrent reconcile or revision
+        // of it waits, and this re-read returns the version committed meanwhile (READ COMMITTED), never a stale one.
+        lockRow: db.prepare('SELECT * FROM documents WHERE owner = ? AND type = ? AND id = ? FOR UPDATE'),
     };
 
     function rowValues(doc, hash, { via, eventId }) {
@@ -207,6 +225,45 @@ function createStore({ db, engine, outbox, purges = null, now = () => Date.now()
         };
     }
 
+    /**
+     * Retire what an owner no longer lists, in one id range of one type. `keep` is every id in (after, through] the
+     * owner still has; a live document in the range that is not in it is tombstoned at its stored revision, through
+     * apply(), so the removal event, the removal feed and the CDN purge are the same as a DELETE's.
+     *
+     * A source outage must never empty the index, so this only ever acts on what the owner named:
+     *   - a document indexed after `asOf` (the moment the owner began reading its catalog) is newer than the list
+     *     and stays;
+     *   - more than `maxRetire` to retire refuses the whole call and changes nothing (a half-read catalog);
+     *   - each tombstone locks and re-reads the row first: one revised or retired meanwhile, even by a reconcile running
+     *     at the same moment, is left alone.
+     * One transaction: either every retirement and its events commit, or none does.
+     * → { refused: 'too_many', would_retire } | { retired: [{ id, revision }], newer, missing, kept }
+     */
+    async function reconcileRange(owner, type, { after = null, through = null, keep, asOf, maxRetire, dryRun = false, traceId = null }) {
+        return await db.tx(async () => {
+            const p = { owner, type, after, through, keep, as_of: asOf };
+            const c = await st.rangeUnlisted.get(p);
+            const live = new Set((await st.rangeListedLive.all(p)).map((r) => r.id));
+            const report = { newer: Number(c.newer), missing: keep.filter((id) => !live.has(id)), kept: live.size };
+            const due = Number(c.due);
+            const list = async (limit) => (await st.rangeDue.all({ ...p, limit })).map((r) => ({ id: r.id, revision: Number(r.revision) }));
+            if (dryRun) return { ...report, would_retire: due, retired: await list(DRY_RUN_LIST), dry_run: true };
+            if (due > maxRetire) return { refused: 'too_many', would_retire: due, ...report };
+            const retired = [];
+            // In id order, so two reconciles of overlapping ranges take the row locks in the same order.
+            for (const r of await list(maxRetire)) {
+                const cur = await st.lockRow.get(owner, type, r.id);
+                if (!cur || cur.deleted || Number(cur.revision) !== Number(r.revision) || Number(cur.indexed_at) > asOf) {
+                    report.newer++;
+                    continue;
+                }
+                const out = await apply({ owner, type, id: r.id, revision: Number(cur.revision), deleted: true }, { via: 'reconcile', traceId });
+                if (out.outcome === 'applied') retired.push({ id: r.id, revision: Number(cur.revision) });
+            }
+            return { ...report, retired };
+        });
+    }
+
     async function counts() {
         const c = await st.counts.get();
         return {
@@ -233,7 +290,7 @@ function createStore({ db, engine, outbox, purges = null, now = () => Date.now()
         return row ? Number(row.n) : 0;
     }
 
-    return { apply, remove, get, byRid, byRids, ownerPage, counts, newestPublic, publicCoverage, publicIndexedSince, EXPOSURE_NAME };
+    return { apply, remove, get, byRid, byRids, ownerPage, reconcileRange, counts, newestPublic, publicCoverage, publicIndexedSince, EXPOSURE_NAME };
 }
 
 module.exports = { createStore, EXPOSURE_NAME };

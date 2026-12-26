@@ -60,7 +60,15 @@ whatever the owner sent.
 
 Both paths share one revision order. Reconciliation: `GET /api/v1/owners/:owner/documents`
 lists `(type, id, revision, deleted, hash)`; diff it against the source of truth and re-send what
-differs. Refused events are listed at `GET /api/v1/owners/:owner/rejections`.
+differs. To retire what the source no longer has, walk the catalog in id order (byte order) and send
+each chunk to `POST /api/v1/owners/:owner/reconcile` as `{ type, as_of, after_id, through_id, ids }`
+(at most 1000 ids; `as_of` is when the catalog read began): Search tombstones the live documents in
+`(after_id, through_id]` that the chunk does not list, with the same removal event, feed and purge as
+a `DELETE`. So that a source outage is never a blanket removal, an empty list for a whole type is
+refused (409 `search.reconcile_empty`), more than `max_retire` (default 100, at most 500) refuses the
+chunk and changes nothing (409 `search.reconcile_too_many`), a document indexed after `as_of` stays,
+and `dry_run: true` only reports. When the source cannot be read, do not call it. A retired document
+comes back with a higher revision. Refused events are listed at `GET /api/v1/owners/:owner/rejections`.
 
 ## Shapes the planned products will send
 
