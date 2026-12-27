@@ -5,7 +5,6 @@
  *
  *   available()                 the extension and search_embeddings table are both there
  *   hasEmbeddings()             at least one vector for the configured model exists
- *   existing()                  Map(identity -> { model, dim, content_hash }) for the embedder
  *   put(row)                    store/replace one document's vector (owner, type, key is the identity)
  *   nearest({ vector, filters, limit })  the top hits by cosine distance, public listed only
  *
@@ -46,21 +45,6 @@ function createPgVectorStore({ db, model = 'bge-small-en-v1.5', dim = 384 }) {
         return Boolean(row);
     }
 
-    /** One round trip for the embedder: every stored vector's identity and content hash. */
-    async function existing() {
-        const out = new Map();
-        if (!await available()) return out;
-        const rows = await db.prepare('SELECT owner, type, key, model, dim, content_hash FROM search_embeddings').all();
-        for (const row of rows) {
-            out.set(identity(row.owner, row.type, row.key), {
-                model: row.model,
-                dim: Number(row.dim),
-                content_hash: row.content_hash,
-            });
-        }
-        return out;
-    }
-
     async function put({ owner, type, key, embedding, contentHash, updatedAt = new Date().toISOString() }) {
         if (!Array.isArray(embedding) || embedding.length !== dim) throw new Error(`embedding must have ${dim} dimensions`);
         await db.prepare(`INSERT INTO search_embeddings (owner, type, key, model, dim, embedding, content_hash, updated_at)
@@ -94,7 +78,7 @@ function createPgVectorStore({ db, model = 'bge-small-en-v1.5', dim = 384 }) {
 
     return {
         name: 'pgvector', model, dim,
-        available, hasEmbeddings, existing, put, nearest,
+        available, hasEmbeddings, put, nearest,
     };
 }
 

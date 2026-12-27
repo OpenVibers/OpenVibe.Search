@@ -10,7 +10,7 @@ const { testDb } = require('./db');
 const { fuseRrf } = require('../server/fabric/rrf');
 const { embeddingText } = require('../server/fabric/embedder');
 const { createQueryEmbeddingCache } = require('../server/fabric/embed');
-const { identity } = require('../server/fabric/vector-store');
+const { seedVectorMetadata, putMetadata } = require('./vector-metadata');
 
 const t = suite('hybrid');
 
@@ -20,16 +20,17 @@ class FakeVectors {
         this._has = has;
         this.model = model;
         this.dim = dim;
-        this.embedded = new Map();
+        this.db = null;
+        this.seedTestDb = seedVectorMetadata;
         this.puts = [];
         this.hits = [];
     }
     async available() { return this._available; }
     async hasEmbeddings() { return this._has; }
-    async existing() { return new Map(this.embedded); }
+    attachTestDb(db) { this.db = db; }
     async put(row) {
         this.puts.push(row);
-        this.embedded.set(identity(row.owner, row.type, row.key), { model: this.model, dim: this.dim, content_hash: row.contentHash });
+        await putMetadata(this.db, row, this.model, this.dim);
     }
     async nearest({ limit = 100 }) { return this.hits.slice(0, limit); }
 }
@@ -147,18 +148,18 @@ t('the embedder respects SEARCH_EMBED_PER_MIN per rolling minute', async () => {
         for (let i = 0; i < 40; i++) await svc.store.apply(doc({ id: `rate-${i}`, title: `Rate ${i}` }));
         const first = await svc.embedder.tick();
         assert.strictEqual(first.embedded, 33, 'at most 33 documents in the first minute');
-        assert.strictEqual(first.pending, 7);
+        assert.strictEqual(first.queued_pending, 7);
         assert.deepStrictEqual(embeddings.calls.map((b) => b.length), [32, 1]);
 
         const second = await svc.embedder.tick();
         assert.strictEqual(second.embedded, 0, 'the minute budget is spent');
-        assert.strictEqual(second.pending, 7);
+        assert.strictEqual(second.queued_pending, 7);
         assert.strictEqual(embeddings.calls.length, 2);
 
         clock.t += 60000;
         const third = await svc.embedder.tick();
         assert.strictEqual(third.embedded, 7, 'the next rolling minute continues');
-        assert.strictEqual(third.pending, 0);
+        assert.strictEqual(third.queued_pending, 0);
     } finally {
         await svc.stop();
     }

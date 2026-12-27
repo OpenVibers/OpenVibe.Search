@@ -6,6 +6,6 @@
 const { createTestDb, pgAvailable } = require('openvibe-sdk/testing');
 const { MIGRATIONS } = require('../server/db');
 
-const testDb = ({ store = process.env.SEARCH_TEST_STORE || 'pglite', max = 4 } = {}) => createTestDb({ migrations: MIGRATIONS, store, service: 'search', max });
+const testDb = ({ store = process.env.SEARCH_TEST_STORE || 'pglite', max = 4, seed } = {}) => createTestDb({ migrations: MIGRATIONS, store, service: 'search', max, seed });
 
 module.exports = { testDb, pgAvailable };
