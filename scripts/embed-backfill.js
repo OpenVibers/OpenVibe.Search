@@ -46,12 +46,20 @@ async function main() {
         }
 
         let done = 0;
+        let repair = true; // even a recently scanned queue may miss a manually repaired vector
         for (;;) {
-            const r = await embedder.tick();
+            const r = await embedder.tick({ repair });
+            repair = false;
             if (r.skipped) { console.log(`[embed-backfill] stopped: ${r.skipped}`); break; }
             done += r.embedded || 0;
-            console.log(`[embed-backfill] ${done} embedded, ${r.pending || 0} pending${r.failed ? ` (${r.error})` : ''}`);
-            if (!r.pending) break;
+            if (r.backoff) { await sleep(r.retry_at - Date.now()); continue; }
+            console.log(`[embed-backfill] ${done} embedded, ${r.queued_pending} queued${r.failed ? ` (${r.error})` : ''}`);
+            if (!r.queued_pending) {
+                const remaining = await embedder.plan();
+                if (!remaining.pending) break;
+                repair = true;
+                continue;
+            }
             if (r.failed) await sleep((r.retry_at || Date.now() + 2000) - Date.now());
             else if (!r.embedded) await sleep(60000);   // the rolling minute's budget is spent
         }

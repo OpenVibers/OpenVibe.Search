@@ -51,7 +51,8 @@ async function boot({ env = {}, fetchImpl, jwksFetch, networkPush, now, vectorSt
         ...env,
     });
     // One database per boot (PGlite, or SEARCH_TEST_STORE=pg: the containers), dropped when the boot stops.
-    const testdb = await require('./db').testDb();
+    const testdb = await require('./db').testDb({ seed: vectorStore?.seedTestDb });
+    if (vectorStore?.attachTestDb) vectorStore.attachTestDb(testdb.db);
     const inner = fetchImpl || globalThis.fetch;
     const jwks = jwksFetch || stubJwks;
     const fetchImplBoth = async (url, opts) => String(url).includes('/api/.well-known/jwks') ? jwks(url, opts) : inner(url, opts);

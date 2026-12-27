@@ -4,20 +4,19 @@
  *
  * It is a job loop in the codebase's style (createPurger/createSavedNotifier): start() puts an unref'd
  * timer on the process, tick() is one pass (overlapping calls share it), stop() clears it and waits.
- * Every pass takes the public, published documents and compares their documents.hash with the stored
- * search_embeddings.content_hash; a document with no row, a changed hash, another model or another
- * dimension is pending. It embeds up to 32 at a time — title + summary + body, cut to 2 000 characters
- * — through OpenVibe.AI, and stores each vector under the documents table's identity (owner, type, id).
+ * A transactional queue of document ids supplies the next public documents whose vector is missing or
+ * stale. A periodic metadata-only comparison repairs missed work; idle ticks read no document bodies. It embeds up
+ * to 32 at a time — title + summary + body, cut to 2 000 characters — through OpenVibe.AI, and stores each vector under the documents table's identity (owner, type, id).
  *
  * It is off when SEARCH_EMBED=0, under the restore-drill flag (SEARCH_DRILL=1), or when AI is not
- * configured. Never embeds a document whose visibility is not 'public' (drafts, unpublished,
- * unlisted, members and private documents have no vector at all). At most SEARCH_EMBED_PER_MIN
+ * configured. Selects only public, published documents; a withdrawn or changed document cannot receive an
+ * in-flight result, and nearest() never serves stale vectors for nonpublic rows. At most SEARCH_EMBED_PER_MIN
  * documents are embedded per rolling minute. A failed AI call stores nothing and backs off
  * exponentially (2 s .. 1 h); the documents stay pending and are retried after the delay.
  *
  * createEmbedder({ db, vectors, embeddings, config, now?, log? }) -> { start, stop, tick, state, running }
  */
-const { identity } = require('./vector-store');
+const { createEmbeddingQueue } = require('./embed-queue');
 
 const BATCH_SIZE = 32;
 const MAX_CHARS = 2000;
@@ -45,6 +44,7 @@ function createEmbedder({ db, vectors, embeddings, config, now = () => Date.now(
     const perMinute = Math.max(1, Number(embed.perMinute) || 120);
     const intervalMs = Math.max(1000, Number(embed.intervalMs) || 60000);
     const off = disabledReason(config, embeddings);
+    const queue = createEmbeddingQueue({ db, vectors, now });
 
     let timer = null;
     let ticking = null;
@@ -66,79 +66,59 @@ function createEmbedder({ db, vectors, embeddings, config, now = () => Date.now(
         return nextTryAt;
     }
 
-    async function publicDocuments() {
-        return await db.prepare(`SELECT rid, owner, type, id, hash, doc FROM documents
-            WHERE deleted = 0 AND visibility = 'public' AND publication_state = 'published'
-            ORDER BY rid`).all();
-    }
-
-    async function doTick() {
+    async function doTick({ repair = false } = {}) {
         if (off) return { skipped: off };
         if (now() < nextTryAt) return { backoff: true, retry_at: nextTryAt, failures };
         if (!vectors || typeof vectors.available !== 'function') return { skipped: 'no_vectors' };
         if (!await vectors.available()) return { skipped: 'no_vectors' };
 
-        const docs = await publicDocuments();
-        const existing = await vectors.existing();
-        const pending = docs.filter((row) => {
-            const prev = existing.get(identity(row.owner, row.type, row.id));
-            return !prev || prev.model !== vectors.model || prev.dim !== vectors.dim || prev.content_hash !== row.hash;
-        });
-        if (!pending.length) return { embedded: 0, batches: 0, pending: 0 };
-
+        await queue.refresh({ force: repair });
+        const sample = queue.config();
         let embedded = 0;
         let batches = 0;
-        let at = 0;
-        while (at < pending.length) {
-            const left = budgetLeft();
+        // Bound stale/finished candidate inspection too, even if it does not spend the AI budget.
+        let inspected = 0;
+        const status = async (extra = {}) => ({ embedded, batches, queued_pending: await queue.queued(), ...extra });
+        while (inspected < perMinute) {
+            const left = Math.min(budgetLeft(), perMinute - inspected);
             if (left <= 0) break;
-            const rows = pending.slice(at, at + Math.min(BATCH_SIZE, left, pending.length - at));
-            const texts = rows.map((row) => embeddingText(row.doc));
-            const r = await embeddings.embed(texts);
-            usedThisWindow += rows.length;
-            if (!r || !r.ok) {
-                const retryAt = backoff((r && r.error) || 'AI did not answer');
-                return { embedded, batches, pending: pending.length - embedded, failed: 1, error: (r && r.error) || 'AI did not answer', retry_at: retryAt };
+            const candidates = await queue.next(Math.min(BATCH_SIZE, left), sample);
+            if (!candidates.length) break;
+            inspected += candidates.length;
+            const rows = candidates.filter(r => r.doc != null);
+            const output = new Map();
+            if (rows.length) {
+                const r = await embeddings.embed(rows.map(row => embeddingText(row.doc)));
+                usedThisWindow += rows.length;
+                if (!r || !r.ok) {
+                    const error = (r && r.error) || 'AI did not answer';
+                    return status({ failed: 1, error, retry_at: backoff(error) });
+                }
+                const vectorsOut = r.vectors || [];
+                if (vectorsOut.length !== rows.length || vectorsOut.some(v => !Array.isArray(v) || v.length !== sample.dim)) {
+                    return status({ failed: 1, error: 'invalid vectors', retry_at: backoff(`AI answered ${vectorsOut.length} vector(s) of the wrong dimension`) });
+                }
+                for (let i = 0; i < rows.length; i++) output.set(String(rows[i].rid), vectorsOut[i]);
+                failures = 0;
+                nextTryAt = 0;
+                batches++;
             }
-            const vectorsOut = r.vectors || [];
-            if (vectorsOut.length !== rows.length || vectorsOut.some((v) => !Array.isArray(v) || v.length !== vectors.dim)) {
-                const retryAt = backoff(`AI answered ${vectorsOut.length} vector(s) of the wrong dimension`);
-                return { embedded, batches, pending: pending.length - embedded, failed: 1, error: 'invalid vectors', retry_at: retryAt };
-            }
-            const updatedAt = new Date(now()).toISOString();
-            for (let i = 0; i < rows.length; i++) {
-                const row = rows[i];
-                await vectors.put({
-                    owner: row.owner, type: row.type, key: row.id,
-                    embedding: vectorsOut[i], contentHash: row.hash, updatedAt,
-                });
-            }
-            failures = 0;
-            nextTryAt = 0;
-            embedded += rows.length;
-            batches++;
-            at += rows.length;
+            embedded += await queue.finish(candidates, output, sample, new Date(now()).toISOString());
         }
-        return { embedded, batches, pending: Math.max(0, pending.length - embedded) };
+        return status();
     }
 
-    /** What one pass would do, without calling AI or writing anything (scripts/embed-backfill.js --dry). */
+    /** Exact dry-run counts, no AI and no queue/state writes (scripts/embed-backfill.js --dry). */
     async function plan() {
         if (off) return { skipped: off };
         if (!vectors || typeof vectors.available !== 'function') return { skipped: 'no_vectors' };
         if (!await vectors.available()) return { skipped: 'no_vectors' };
-        const docs = await publicDocuments();
-        const existing = await vectors.existing();
-        const pending = docs.filter((row) => {
-            const prev = existing.get(identity(row.owner, row.type, row.id));
-            return !prev || prev.model !== vectors.model || prev.dim !== vectors.dim || prev.content_hash !== row.hash;
-        });
-        return { available: true, public: docs.length, embedded: docs.length - pending.length, pending: pending.length };
+        return queue.plan();
     }
 
     /** One pass (overlapping calls share it). */
-    function tick() {
-        if (!ticking) ticking = doTick().finally(() => { ticking = null; });
+    function tick(options) {
+        if (!ticking) ticking = doTick(options).finally(() => { ticking = null; });
         return ticking;
     }
 
