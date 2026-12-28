@@ -4,7 +4,8 @@
  * GROUP BY over cdn_purges took 52 ms and ran 242,948 times on production (11-18 to 12-28, 334,210 rows).
  * Now pending is counted from the pending-only index on every call, and the finished totals are kept for
  * finishedKeepMs. This proves the answer is the full count's, the pending plan does not read the table,
- * and the finished rows are not read again inside the window.
+ * the finished rows are not read again inside the window, and a fresh answer is one snapshot: a purge that
+ * goes pending → finished while it is counted is counted once (finished-refresh-conserves-total).
  *
  *   node test/purge-counts.test.js
  */
@@ -33,14 +34,33 @@ const KEEP = 600_000;
             return out;
         };
 
-        // Count how often the finished rows are read.
+        // Count how often the finished rows are read (the full count over every state). With `between`
+        // set, the first count statement of the next cdnCounts() runs, then between() changes the table,
+        // and any further count statement of that call waits for it: a purge changing state mid-count.
         let finishedReads = 0;
+        let between = null;
+        let gate = null;
         const spy = Object.create(db);
         spy.prepare = (sql) => {
             const stmt = db.prepare(sql);
-            if (!/<> 'pending'/.test(sql)) return stmt;
-            return { ...stmt, all: async (...a) => { finishedReads += 1; return stmt.all(...a); } };
+            if (!/COUNT\(\*\)[\s\S]*FROM cdn_purges/.test(sql)) return stmt;
+            const full = /GROUP BY state/.test(sql);
+            const watched = (fn) => async (...a) => {
+                if (full) finishedReads += 1;
+                if (!between) return fn(...a);
+                if (gate) { await gate; return fn(...a); }
+                let open;
+                gate = new Promise((resolve) => { open = resolve; });
+                const r = await fn(...a);
+                await between();
+                between = null;
+                open();
+                return r;
+            };
+            return { ...stmt, get: watched(stmt.get), all: watched(stmt.all) };
         };
+        const midCount = (fn) => { between = fn; gate = null; };
+        const total = (c) => c.pending + c.purged + c.failed + c.skipped;
 
         let t = 1_000_000;
         const q = createPurgeQueue(spy, { config: { cloudflareToken: '', zones: [], relatedPaths: [] }, now: () => t, finishedKeepMs: KEEP });
@@ -77,6 +97,46 @@ const KEEP = 600_000;
         const every = createPurgeQueue(db, { config: { cloudflareToken: '', zones: [], relatedPaths: [] }, finishedKeepMs: 0 });
         await db.prepare("UPDATE cdn_purges SET state = 'purged', done_at = 4 WHERE url = 'https://openvibe.wiki/q/new'").run();
         assert.deepStrictEqual(await every.cdnCounts(), await full());
+
+        // finished-refresh-conserves-total: one purge finishes while a fresh count is being taken. Before and
+        // after, the table holds the same rows (pending 3 + finished 20002 = 20005); the answer must be one of
+        // those two moments, never the pending of one and the finished of the other (3 + 20003 = 20006).
+        const fresh = createPurgeQueue(spy, { config: { cloudflareToken: '', zones: [], relatedPaths: [] }, finishedKeepMs: 0 });
+        const rows = total(await full());
+        assert.strictEqual(rows, 20005);
+        const finishOne = (url, at) => async () => {
+            await db.prepare("UPDATE cdn_purges SET state = 'purged', done_at = ? WHERE url = ?").run(at, url);
+        };
+        midCount(finishOne('https://openvibe.wiki/q/1', 5));
+        const seen = await fresh.cdnCounts();
+        assert.strictEqual(between, null, 'the purge finished while the count was taken');
+        assert.strictEqual(total(seen), rows, `each purge counted once: ${JSON.stringify(seen)}`);
+        assert.ok(seen.pending === 3 || seen.pending === 2, JSON.stringify(seen));
+        assert.deepStrictEqual(await fresh.cdnCounts(), await full(), 'and the next fresh count is the table now');
+
+        // The same at the refresh past the window (finishedKeepMs > 0): the full count is one snapshot too.
+        let t2 = 5_000_000;
+        const windowed = createPurgeQueue(spy, { config: { cloudflareToken: '', zones: [], relatedPaths: [] }, now: () => t2, finishedKeepMs: KEEP });
+        assert.deepStrictEqual(await windowed.cdnCounts(), await full());
+        t2 += KEEP;
+        midCount(finishOne('https://openvibe.wiki/q/2', 6));
+        const refreshed = await windowed.cdnCounts();
+        assert.strictEqual(between, null, 'the purge finished while the refresh was taken');
+        assert.strictEqual(total(refreshed), rows, `each purge counted once at the refresh: ${JSON.stringify(refreshed)}`);
+
+        // A failed full count is not kept: the next call reads again and answers.
+        let t3 = 9_000_000;
+        let fail = true;
+        const flaky = Object.create(db);
+        flaky.prepare = (sql) => {
+            const stmt = db.prepare(sql);
+            if (!/GROUP BY state/.test(sql)) return stmt;
+            return { ...stmt, all: async (...a) => { if (fail) { fail = false; throw new Error('db down'); } return stmt.all(...a); } };
+        };
+        const recovering = createPurgeQueue(flaky, { config: { cloudflareToken: '', zones: [], relatedPaths: [] }, now: () => t3, finishedKeepMs: KEEP });
+        await assert.rejects(recovering.cdnCounts(), /db down/);
+        t3 += 1;
+        assert.deepStrictEqual(await recovering.cdnCounts(), await full(), 'after a failure, a fresh full count');
     } finally {
         await db.close();
     }
