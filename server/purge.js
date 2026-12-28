@@ -20,10 +20,21 @@
  * header and never stored or logged.
  */
 
+const { kept } = require('./observability');
+
 const BACKOFF_MS = [2000, 10000, 60000, 300000, 900000, 1800000, 3600000];
 const MAX_ATTEMPTS = 8;
 const FILES_PER_CALL = 30;
 const DETAIL_MAX = 300;
+
+/**
+ * How long the finished totals (purged, failed, skipped) are kept between reads. The full
+ * GROUP BY over cdn_purges took 52 ms and ran 242,948 times from 11-18 to 12-28 (334,210 rows),
+ * asked by /api/ready and every /metrics scrape. Finished rows only ever grow, so their totals
+ * are read once per 10 minutes in production; the pending count is read every time from the
+ * pending-only index. Every call elsewhere (tests read their own writes).
+ */
+const FINISHED_MS = process.env.NODE_ENV === 'production' ? 600_000 : 0;
 
 /** The zone a URL belongs to: exact host or a parent domain in the map, longest first. */
 function zoneFor(url, zones) {
@@ -48,7 +59,7 @@ function purgeUrls(canonicalUrl, relatedPaths) {
     return [...new Set(out)];
 }
 
-function createPurgeQueue(db, { config, now = () => Date.now() }) {
+function createPurgeQueue(db, { config, now = () => Date.now(), finishedKeepMs = FINISHED_MS }) {
     const cdnOn = Boolean(config.cloudflareToken);
     const st = {
         insRemoval: db.prepare(`INSERT INTO removals (event_id, owner, type, id, revision, reason, previous_exposure, exposure, canonical_url, at)
@@ -57,7 +68,9 @@ function createPurgeQueue(db, { config, now = () => Date.now() }) {
             VALUES (@removal_seq, @zone_id, @url, @state, @detail, @created_at, @done_at)
             ON CONFLICT (zone_id, url) WHERE state = 'pending' DO NOTHING`),
         ownerFeed: db.prepare('SELECT * FROM removals WHERE owner = ? AND seq > ? ORDER BY seq LIMIT ?'),
-        cdnCounts: db.prepare('SELECT state, COUNT(*) AS n FROM cdn_purges GROUP BY state'),
+        // Matches the predicate of idx_cdn_purges_pending: an index-only count, never the table.
+        pendingCount: db.prepare("SELECT COUNT(*) AS n FROM cdn_purges WHERE state = 'pending'"),
+        finishedCounts: db.prepare("SELECT state, COUNT(*) AS n FROM cdn_purges WHERE state <> 'pending' GROUP BY state"),
         purgesFor: db.prepare('SELECT * FROM cdn_purges WHERE removal_seq = ? ORDER BY seq'),
     };
 
@@ -98,10 +111,16 @@ function createPurgeQueue(db, { config, now = () => Date.now() }) {
         };
     }
 
-    async function cdnCounts() {
-        const out = { pending: 0, purged: 0, failed: 0, skipped: 0 };
-        for (const r of await st.cdnCounts.all()) out[r.state] = r.n;
+    const finished = kept(async () => {
+        const out = { purged: 0, failed: 0, skipped: 0 };
+        for (const r of await st.finishedCounts.all()) out[r.state] = Number(r.n);
         return out;
+    }, finishedKeepMs, now);
+
+    /** { pending, purged, failed, skipped }: pending now, the finished totals as of at most finishedKeepMs ago. */
+    async function cdnCounts() {
+        const [p, f] = await Promise.all([st.pendingCount.get(), finished()]);
+        return { pending: Number(p.n), ...f };
     }
 
     return { record, ownerFeed, cdnCounts, purgesFor: async (seq) => await st.purgesFor.all(seq), cdnOn: () => cdnOn };
@@ -218,4 +237,4 @@ function createPurger({ db, config, fetchImpl = globalThis.fetch, log = console,
     return { start, stop, flush, running: () => Boolean(timer) };
 }
 
-module.exports = { createPurgeQueue, createPurger, zoneFor, purgeUrls, MAX_ATTEMPTS, FILES_PER_CALL };
+module.exports = { createPurgeQueue, createPurger, zoneFor, purgeUrls, MAX_ATTEMPTS, FILES_PER_CALL, FINISHED_MS };
