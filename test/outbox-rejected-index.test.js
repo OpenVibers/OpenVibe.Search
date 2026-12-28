@@ -6,6 +6,7 @@
  */
 const assert = require('assert');
 const { testDb } = require('./db');
+const { planIndexes } = require('./plan');
 
 (async () => {
     const { db } = await testDb();
@@ -23,12 +24,13 @@ const { testDb } = require('./db');
         const count = await db.prepare('SELECT count(*) AS n FROM service_outbox WHERE rejected_at IS NOT NULL').get();
         assert.strictEqual(Number(count.n), 1, 'the count still sees the one rejected event');
 
-        await db.query('SET enable_seqscan = off');
-        const plan = (await db.prepare('EXPLAIN SELECT count(*) FROM service_outbox WHERE rejected_at IS NOT NULL').all())
-            .map((r) => r['QUERY PLAN']).join('\n');
-        assert.match(plan, /service_outbox_rejected/, plan);
+        // The index can serve the count: sequential scans off for that one statement (SET LOCAL, test/plan.js), not
+        // a session SET that a pooled connection keeps or another connection never sees.
+        const plan = await planIndexes(db, 'SELECT count(*) FROM service_outbox WHERE rejected_at IS NOT NULL', [], { analyze: ['service_outbox'] });
+        assert.ok(plan.indexes.includes('service_outbox_rejected'), plan.text);
+        assert.deepStrictEqual(plan.seqScans, [], plan.text);
     } finally {
         await db.close();
     }
-    console.log('ok - the rejected outbox count is an index-only scan over service_outbox_rejected');
+    console.log('ok - the rejected outbox count can use service_outbox_rejected');
 })().catch((err) => { console.error(err); process.exit(1); });
