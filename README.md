@@ -370,7 +370,13 @@ the `search.document.removed` event it records:
   retried one URL at a time and then marked `failed`. The token needs only *Zone → Cache Purge →
   Purge* on those zones; it is read from the environment, sent only in the Authorization header,
   and never stored or logged. `/api/ready` reports the purge state and counts, `/metrics` the
-  `search_cdn_purges{state}` gauge (`test/purge.test.js`, against a mocked Cloudflare API).
+  `search_cdn_purges{state}` gauge (`test/purge.test.js`, against a mocked Cloudflare API). The
+  counts of all four states are read in one statement, so a purge that finishes meanwhile is counted
+  once, and in production that count is kept for 10 minutes: inside the window `pending` is read from
+  the pending-only index on every call and the finished totals (`purged`, `failed`, `skipped`) are the
+  kept ones, so a purge finishing inside the window shows in them at the next full count
+  (`test/purge-counts.test.js`).
+  Nothing deletes `cdn_purges` rows: finished purges are kept for good, as the record of what was purged.
 
 ## Owns
 
