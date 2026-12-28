@@ -3,7 +3,7 @@
  * The purge counts on /api/ready and the search_cdn_purges gauge (server/purge.js cdnCounts). The full
  * GROUP BY over cdn_purges took 52 ms and ran 242,948 times on production (11-18 to 12-28, 334,210 rows).
  * Now pending is counted from the pending-only index on every call, and the finished totals are kept for
- * finishedKeepMs. This proves the answer is the full count's, the pending plan does not read the table,
+ * finishedKeepMs. This proves the answer is the full count's, the pending count can use its index (pending-count-uses-index),
  * the finished rows are not read again inside the window, and a fresh answer is one snapshot: a purge that
  * goes pending → finished while it is counted is counted once (finished-refresh-conserves-total).
  *
@@ -11,6 +11,7 @@
  */
 const assert = require('assert');
 const { testDb } = require('./db');
+const { planIndexes } = require('./plan');
 const { createPurgeQueue } = require('../server/purge');
 
 const ZONE = 'a'.repeat(32);
@@ -87,11 +88,15 @@ const KEEP = 600_000;
         assert.deepStrictEqual(await q.cdnCounts(), await full(), 'past the window: the full count again');
         assert.strictEqual(finishedReads, 2);
 
-        // The per-call count reads only an index of the pending rows, never the table.
-        const plan = (await db.prepare("EXPLAIN SELECT COUNT(*) AS n FROM cdn_purges WHERE state = 'pending'").all())
-            .map((r) => r['QUERY PLAN']).join('\n');
-        assert.doesNotMatch(plan, /Seq Scan/, plan);
-        assert.match(plan, /Index Only Scan using idx_cdn_purges_(pending|due)/, plan);
+        // pending-count-uses-index: the per-call count can be served by an index of the pending rows, never a walk
+        // of the table. Which node PostgreSQL picks (index-only, bitmap) moves with row counts and statistics; the
+        // index it reads is what matters, so that is all this compares (test/plan.js).
+        const pendingSql = "SELECT COUNT(*) AS n FROM cdn_purges WHERE state = 'pending'";
+        for (const settings of [{}, { enable_indexonlyscan: 'off' }, { enable_bitmapscan: 'off' }]) {
+            const plan = await planIndexes(db, pendingSql, [], { analyze: ['cdn_purges'], settings });
+            assert.deepStrictEqual(plan.seqScans, [], plan.text);
+            assert.ok(plan.indexes.some((i) => /^idx_cdn_purges_(pending|due)$/.test(i)), `${JSON.stringify(settings)}: ${plan.text}`);
+        }
 
         // finishedKeepMs 0 (every environment but production): every call reads, as before.
         const every = createPurgeQueue(db, { config: { cloudflareToken: '', zones: [], relatedPaths: [] }, finishedKeepMs: 0 });
