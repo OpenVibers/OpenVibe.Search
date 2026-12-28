@@ -132,14 +132,17 @@ function createPurgeQueue(db, { config, now = () => Date.now(), finishedKeepMs =
     /**
      * { pending, purged, failed, skipped }. A fresh full count when none is kept (every call with
      * finishedKeepMs 0); inside the window, pending now and the finished totals of the kept count
-     * (a purge finishing inside the window shows in the totals at the next full count).
+     * (a purge finishing inside the window shows in the totals at the next full count). Each call
+     * answers from the hold it chose: while it waits for pending, another call may start or finish
+     * the next full count and replace `hold`.
      */
     async function cdnCounts() {
         if (!(finishedKeepMs > 0)) return allCounts();
-        if (hold && hold.pending) return { ...(await hold.pending) };
-        if (hold && now() - hold.at < finishedKeepMs) {
+        const kept = hold;
+        if (kept && kept.pending) return { ...(await kept.pending) };
+        if (kept && now() - kept.at < finishedKeepMs) {
+            const { purged, failed, skipped } = kept.value;
             const p = await st.pendingCount.get();
-            const { purged, failed, skipped } = hold.value;
             return { pending: Number(p.n), purged, failed, skipped };
         }
         return { ...(await fullCount()) };

@@ -137,6 +137,53 @@ const KEEP = 600_000;
         await assert.rejects(recovering.cdnCounts(), /db down/);
         t3 += 1;
         assert.deepStrictEqual(await recovering.cdnCounts(), await full(), 'after a failure, a fresh full count');
+
+        // overlapping-expiry-reads: a read inside the window (1 ms before it ends) is still waiting for its
+        // pending count when a second read, at expiry, starts the fresh full count. The first settles while
+        // the fresh one is outstanding: it answers from the kept count it chose, the second from the table now.
+        const gated = () => {
+            const g = {};
+            g.reached = new Promise((resolve) => { g.reach = resolve; });
+            g.open = new Promise((resolve) => { g.release = resolve; });
+            return g;
+        };
+        let pendingGate = null;
+        let fullGate = null;
+        const slow = Object.create(db);
+        slow.prepare = (sql) => {
+            const stmt = db.prepare(sql);
+            const wait = (gate, fn) => async (...a) => {
+                const g = gate();
+                const r = await fn(...a);
+                if (g) { g.reach(); await g.open; }
+                return r;
+            };
+            if (/GROUP BY state/.test(sql)) return { ...stmt, all: wait(() => fullGate, stmt.all) };
+            if (/COUNT\(\*\)[\s\S]*WHERE state = 'pending'/.test(sql)) return { ...stmt, get: wait(() => pendingGate, stmt.get) };
+            return stmt;
+        };
+        await db.prepare(`INSERT INTO cdn_purges (removal_seq, zone_id, url, state, created_at) VALUES (10, ?, 'https://openvibe.wiki/q/overlap', 'pending', 7)`).run(ZONE);
+        let t4 = 13_000_000;
+        const overlapping = createPurgeQueue(slow, { config: { cloudflareToken: '', zones: [], relatedPaths: [] }, now: () => t4, finishedKeepMs: KEEP });
+        const before = await full();
+        assert.deepStrictEqual(await overlapping.cdnCounts(), before);
+        t4 += KEEP - 1;
+        pendingGate = gated();
+        const early = overlapping.cdnCounts();
+        await pendingGate.reached;
+        await finishOne('https://openvibe.wiki/q/overlap', 8)();
+        const after = await full();
+        assert.strictEqual(after.pending, before.pending - 1);
+        assert.strictEqual(after.purged, before.purged + 1);
+        t4 += 1;
+        fullGate = gated();
+        const atExpiry = overlapping.cdnCounts();
+        await fullGate.reached;
+        pendingGate.release();
+        assert.deepStrictEqual(await early, before, 'the read inside the window answers from the count it chose');
+        fullGate.release();
+        assert.deepStrictEqual(await atExpiry, after, 'the read at expiry answers from the fresh count');
+        assert.deepStrictEqual(await overlapping.cdnCounts(), { ...after }, 'and the fresh count is kept');
     } finally {
         await db.close();
     }
