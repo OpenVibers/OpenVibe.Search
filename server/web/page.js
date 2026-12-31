@@ -581,13 +581,14 @@ function snippetOf(r) {
 }
 // One place names the item a result card counts views for (openvibe-shared/ov-views fills the card's
 // [data-ov-view-count] place), so the same item shows the same number on every site that shows it:
-// Wiki indexes the published page under its own stored id (not its title, slug or URL), and a Help article is
+// Wiki and Games index a page or creator world under its own stored id (not its title, slug or URL), and a Help article is
 // one question, named by the path its own page lives at (/a/<site>/<slug>, from its <site>:<slug> id). A card
 // that is not public, or whose id is not that shape, names nothing: a number belongs to one item, never to a guess.
 const HELP_QUESTION_ID = /^([A-Za-z0-9][A-Za-z0-9._-]*):([A-Za-z0-9][A-Za-z0-9._-]*)$/;
 function viewRefOf(r) {
     if (r.visibility !== 'public' || typeof r.id !== 'string') return null;
     if (r.owner === 'wiki' && r.type === 'page') return r.id.trim() && r.id.length <= 200 ? `wiki:page:${r.id}` : null;
+    if (r.owner === 'games' && r.type === 'world') return r.id.trim() && r.id.length <= 200 ? `games:world:${r.id}` : null;
     if (r.owner === 'help' && r.type === 'article') {
         const m = HELP_QUESTION_ID.exec(r.id);
         if (!m) return null;
@@ -936,4 +937,4 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
     return router;
 }
 
-module.exports = { pageRouter, setRelease, TEXT_INDEX, robotsTxt, llmsTxt, llmsFullTxt, sitemapXml, homeJsonLd, kindOf };
+module.exports = { pageRouter, setRelease, TEXT_INDEX, robotsTxt, llmsTxt, llmsFullTxt, sitemapXml, homeJsonLd, kindOf, resultsHtml };
