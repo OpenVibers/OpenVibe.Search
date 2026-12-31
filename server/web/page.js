@@ -579,6 +579,29 @@ function snippetOf(r) {
     if (!repeatsTitle) return r.snippet_html;
     return r.summary ? esc(r.summary) : '';
 }
+// One place names the item a result card counts views for (openvibe-shared/ov-views fills the card's
+// [data-ov-view-count] place), so the same item shows the same number on every site that shows it:
+// Wiki indexes the published page under its own stored id (not its title, slug or URL), and a Help article is
+// one question, named by the path its own page lives at (/a/<site>/<slug>, from its <site>:<slug> id). A card
+// that is not public, or whose id is not that shape, names nothing: a number belongs to one item, never to a guess.
+const HELP_QUESTION_ID = /^([A-Za-z0-9][A-Za-z0-9._-]*):([A-Za-z0-9][A-Za-z0-9._-]*)$/;
+function viewRefOf(r) {
+    if (r.visibility !== 'public' || typeof r.id !== 'string') return null;
+    if (r.owner === 'wiki' && r.type === 'page') return r.id.trim() && r.id.length <= 200 ? `wiki:page:${r.id}` : null;
+    if (r.owner === 'help' && r.type === 'article') {
+        const m = HELP_QUESTION_ID.exec(r.id);
+        if (!m) return null;
+        const path = `/a/${m[1]}/${m[2]}`;
+        return path.length <= 200 ? `help:question:${path}` : null;
+    }
+    // Food indexes a library recipe under its slug, but the recipe counts under its library lib_ id. Only Food's
+    // explicit view_ref facet names it (never the slug or a guess from the URL); a document without one names nothing.
+    if (r.owner === 'food' && r.type === 'recipe') {
+        const ref = r.facets && r.facets.view_ref;
+        return typeof ref === 'string' && /^food:recipe:lib_[A-Za-z0-9_-]{1,196}$/.test(ref) ? ref : null;
+    }
+    return null;
+}
 function resultsHtml(results) {
     return `<ol class="res">${results.map((r) => {
         const href = safeHref(r.canonical_url);
@@ -586,18 +609,7 @@ function resultsHtml(results) {
         const iso = r.published_at || r.updated_at || '';
         const date = shortDate(iso);
         const snip = snippetOf(r);
-        // Wiki indexes the published page under its own stored id (not its title, slug or URL).
-        const wikiView = r.owner === 'wiki' && r.type === 'page' && r.visibility === 'public'
-            && typeof r.id === 'string' && r.id.trim() && r.id.length <= 200
-            ? `wiki:page:${r.id}` : null;
-        // Food indexes library recipes by slug, but their view identity is the library's lib_ id.
-        // Use only Food's explicit view_ref facet, never the slug or a guess from the result URL.
-        // Older documents without this facet continue to render without a count.
-        const ref = r.facets?.view_ref;
-        const recipeView = r.owner === 'food' && r.type === 'recipe' && r.visibility === 'public'
-            && typeof ref === 'string' && ref === ref.trim() && /^food:recipe:lib_[A-Za-z0-9_-]{1,196}$/.test(ref)
-            ? ref : null;
-        const view = wikiView || recipeView;
+        const view = viewRefOf(r);
         return `<li${view ? ` data-ov-view="${esc(view)}"` : ''}>
 <div class="r-src">${resultIcon(r.owner)}<span class="r-site">${esc(siteName(r.owner))}</span><span class="r-kind">${esc(kindOf(r.owner, r.type))}</span>${view ? '<span class="r-views" data-ov-view-count></span>' : ''}${date ? `<time datetime="${esc(iso)}">${date}</time>` : ''}${r.visibility !== 'public' ? `<span class="r-vis">${esc(r.visibility)}</span>` : ''}</div>
 ${href ? `<a class="t" href="${esc(href)}">${title}</a>` : `<span class="t">${title}</span>`}
