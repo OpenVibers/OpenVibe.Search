@@ -579,6 +579,23 @@ function snippetOf(r) {
     if (!repeatsTitle) return r.snippet_html;
     return r.summary ? esc(r.summary) : '';
 }
+// One place names the item a result card counts views for (openvibe-shared/ov-views fills the card's
+// [data-ov-view-count] place), so the same item shows the same number on every site that shows it:
+// Wiki indexes the published page under its own stored id (not its title, slug or URL), and a Help article is
+// one question, named by the path its own page lives at (/a/<site>/<slug>, from its <site>:<slug> id). A card
+// that is not public, or whose id is not that shape, names nothing: a number belongs to one item, never to a guess.
+const HELP_QUESTION_ID = /^([A-Za-z0-9][A-Za-z0-9._-]*):([A-Za-z0-9][A-Za-z0-9._-]*)$/;
+function viewRefOf(r) {
+    if (r.visibility !== 'public' || typeof r.id !== 'string') return null;
+    if (r.owner === 'wiki' && r.type === 'page') return r.id.trim() && r.id.length <= 200 ? `wiki:page:${r.id}` : null;
+    if (r.owner === 'help' && r.type === 'article') {
+        const m = HELP_QUESTION_ID.exec(r.id);
+        if (!m) return null;
+        const path = `/a/${m[1]}/${m[2]}`;
+        return path.length <= 200 ? `help:question:${path}` : null;
+    }
+    return null;
+}
 function resultsHtml(results) {
     return `<ol class="res">${results.map((r) => {
         const href = safeHref(r.canonical_url);
@@ -586,12 +603,9 @@ function resultsHtml(results) {
         const iso = r.published_at || r.updated_at || '';
         const date = shortDate(iso);
         const snip = snippetOf(r);
-        // Wiki indexes the published page under its own stored id (not its title, slug or URL).
-        const wikiView = r.owner === 'wiki' && r.type === 'page' && r.visibility === 'public'
-            && typeof r.id === 'string' && r.id.trim() && r.id.length <= 200
-            ? `wiki:page:${r.id}` : null;
-        return `<li${wikiView ? ` data-ov-view="${esc(wikiView)}"` : ''}>
-<div class="r-src">${resultIcon(r.owner)}<span class="r-site">${esc(siteName(r.owner))}</span><span class="r-kind">${esc(kindOf(r.owner, r.type))}</span>${wikiView ? '<span class="r-views" data-ov-view-count></span>' : ''}${date ? `<time datetime="${esc(iso)}">${date}</time>` : ''}${r.visibility !== 'public' ? `<span class="r-vis">${esc(r.visibility)}</span>` : ''}</div>
+        const view = viewRefOf(r);
+        return `<li${view ? ` data-ov-view="${esc(view)}"` : ''}>
+<div class="r-src">${resultIcon(r.owner)}<span class="r-site">${esc(siteName(r.owner))}</span><span class="r-kind">${esc(kindOf(r.owner, r.type))}</span>${view ? '<span class="r-views" data-ov-view-count></span>' : ''}${date ? `<time datetime="${esc(iso)}">${date}</time>` : ''}${r.visibility !== 'public' ? `<span class="r-vis">${esc(r.visibility)}</span>` : ''}</div>
 ${href ? `<a class="t" href="${esc(href)}">${title}</a>` : `<span class="t">${title}</span>`}
 ${snip ? `<p class="snip">${snip}</p>` : ''}</li>`;
     }).join('\n')}</ol>`;
