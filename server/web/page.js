@@ -590,8 +590,16 @@ function resultsHtml(results) {
         const wikiView = r.owner === 'wiki' && r.type === 'page' && r.visibility === 'public'
             && typeof r.id === 'string' && r.id.trim() && r.id.length <= 200
             ? `wiki:page:${r.id}` : null;
-        return `<li${wikiView ? ` data-ov-view="${esc(wikiView)}"` : ''}>
-<div class="r-src">${resultIcon(r.owner)}<span class="r-site">${esc(siteName(r.owner))}</span><span class="r-kind">${esc(kindOf(r.owner, r.type))}</span>${wikiView ? '<span class="r-views" data-ov-view-count></span>' : ''}${date ? `<time datetime="${esc(iso)}">${date}</time>` : ''}${r.visibility !== 'public' ? `<span class="r-vis">${esc(r.visibility)}</span>` : ''}</div>
+        // Food indexes library recipes by slug, but their view identity is the library's lib_ id.
+        // Use only Food's explicit view_ref facet, never the slug or a guess from the result URL.
+        // Older documents without this facet continue to render without a count.
+        const ref = r.facets?.view_ref;
+        const recipeView = r.owner === 'food' && r.type === 'recipe' && r.visibility === 'public'
+            && typeof ref === 'string' && ref === ref.trim() && /^food:recipe:lib_[A-Za-z0-9_-]{1,196}$/.test(ref)
+            ? ref : null;
+        const view = wikiView || recipeView;
+        return `<li${view ? ` data-ov-view="${esc(view)}"` : ''}>
+<div class="r-src">${resultIcon(r.owner)}<span class="r-site">${esc(siteName(r.owner))}</span><span class="r-kind">${esc(kindOf(r.owner, r.type))}</span>${view ? '<span class="r-views" data-ov-view-count></span>' : ''}${date ? `<time datetime="${esc(iso)}">${date}</time>` : ''}${r.visibility !== 'public' ? `<span class="r-vis">${esc(r.visibility)}</span>` : ''}</div>
 ${href ? `<a class="t" href="${esc(href)}">${title}</a>` : `<span class="t">${title}</span>`}
 ${snip ? `<p class="snip">${snip}</p>` : ''}</li>`;
     }).join('\n')}</ol>`;
@@ -922,4 +930,4 @@ function pageRouter({ searcher, auth, baseUrl = 'https://search.openvibe.network
     return router;
 }
 
-module.exports = { pageRouter, setRelease, TEXT_INDEX, robotsTxt, llmsTxt, llmsFullTxt, sitemapXml, homeJsonLd, kindOf };
+module.exports = { pageRouter, resultsHtml, setRelease, TEXT_INDEX, robotsTxt, llmsTxt, llmsFullTxt, sitemapXml, homeJsonLd, kindOf };
