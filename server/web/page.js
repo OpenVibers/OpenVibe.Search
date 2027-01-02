@@ -595,6 +595,12 @@ function viewRefOf(r) {
         const path = `/a/${m[1]}/${m[2]}`;
         return path.length <= 200 ? `help:question:${path}` : null;
     }
+    // Food indexes a library recipe under its slug, but the recipe counts under its library lib_ id. Only Food's
+    // explicit view_ref facet names it (never the slug or a guess from the URL); a document without one names nothing.
+    if (r.owner === 'food' && r.type === 'recipe') {
+        const ref = r.facets && r.facets.view_ref;
+        return typeof ref === 'string' && /^food:recipe:lib_[A-Za-z0-9_-]{1,196}$/.test(ref) ? ref : null;
+    }
     return null;
 }
 function resultsHtml(results) {
